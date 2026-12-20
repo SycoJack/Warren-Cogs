@@ -1,0 +1,8 @@
+{
+    "author": [
+        "Warren Productions"
+    ],
+    "description": "Deploy and admin utilities for Red-DiscordBot by Warren Productions. AutoSync enables and syncs slash/hybrid commands on startup when the build changes, preserving commands the owner deliberately disabled and previewing before it enables anything new. Batch runs several commands from one message, one per line, through Red's full dispatch as the invoking user, with adverse mod actions excluded by default and a --dry-run preview. Install either or both; they are independent. Requires Red 3.5.25+. MIT licensed, no third-party dependencies.",
+    "name": "Warren Cogs",
+    "short": "Red-DiscordBot deploy/admin cogs: AutoSync (slash sync on deploy) + Batch (many commands, one message)."
+}
