@@ -1,0 +1,26 @@
+{
+    "author": [
+        "Warren Productions"
+    ],
+    "description": "Batch commands for Red-DiscordBot: [p]batch then one command per line (cap configurable, default 10; blank/# lines ignored; optional prefix per line). Each line runs through Red's full dispatch as the invoking user \u2014 permissions, checks, cooldowns, and guild disabled-command lists apply exactly as if typed alone; batch grants no extra authority. Adverse mod actions are excluded by default (owner-configurable by qualified name, checked again on the resolved command so aliases cannot slip through; subcommand resolution mirrors Group.invoke word semantics \u2014 a quoted trigger such as mod \"kick\" runs the parent fallback, not the child, and is judged as that parent \u2014 with per-group case_insensitive rules, and timeout, external cancellation, and absorbed callback cancellation (command_failed) never count as success or emit command_completion) so confirmation flows are never steamrolled. [p]batch --dry-run previews resolution and checks without executing. Summary reply shows per-line success/failure; one failure never aborts the batch. Prefix-only (slash has no multiline input). Batch itself is cooldown-limited per user (configurable, default 30s).",
+    "disabled": false,
+    "end_user_data_statement": "This cog does not store end user data. It stores only owner configuration (batch cap, cooldown, per-line timeout, excluded command names). Per-user cooldown timestamps are kept in memory only.",
+    "hidden": false,
+    "install_msg": "Load with [p]load batch. Prefix-only, no slash sync needed. Owner settings: [p]batchset.",
+    "min_bot_version": "3.5.25",
+    "min_python_version": [
+        3,
+        10,
+        0
+    ],
+    "name": "Batch",
+    "requirements": [],
+    "short": "Run several commands from one message: [p]batch, one per line, --dry-run preview.",
+    "tags": [
+        "batch",
+        "utility",
+        "commands",
+        "admin"
+    ],
+    "type": "COG"
+}
