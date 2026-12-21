@@ -68,7 +68,7 @@ from redbot.core import Config, commands
 from . import sync_core
 
 log = logging.getLogger("red.autosync")
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 _SETTABLE = ("enable_new", "allow_reenable", "notify_owner",
              "allow_global_removal")
@@ -84,6 +84,18 @@ def _log_failure(phase, exc):
     log.warning("slash auto-sync phase=%s error=%s",
                 phase, type(exc).__name__)
 _COG_DIR = os.path.dirname(os.path.abspath(__file__))
+_EMBED_COLOR = 0x2B6CB0
+_EMBED_ERROR_COLOR = 0x9B2C2C
+
+
+def _embed(text):
+    """Wrap a formatted page/result in a grouped embed;
+    warnings/failures get the error color."""
+    bad = any(mark in text for mark in
+              ("FAILED", "⚠️", "❌", "Needs attention"))
+    return discord.Embed(
+        description=text[:4096],
+        color=_EMBED_ERROR_COLOR if bad else _EMBED_COLOR)
 
 
 class AutoSync(commands.Cog):
@@ -218,7 +230,7 @@ class AutoSync(commands.Cog):
             definitions=sync_core.definitions_hash(roots),
             enable_new=enable_new, allow_reenable=allow_reenable)
 
-    async def _run_sync(self, force=False):
+    async def _run_sync(self, force=False, prefix='!'):
         """One serialized sync. All state (packages, definitions,
         policy, record, baseline, proposed list) is refreshed
         *inside* the lock, and config changes take the same lock,
@@ -345,6 +357,7 @@ class AutoSync(commands.Cog):
                     # the durable record fresh from config,
                     # never the in-memory snapshot.
                     read_record=lambda: self.config.sync_record(),
+                    prefix=prefix,
                     app_command_types={
                         1: discord.AppCommandType.chat_input,
                         2: discord.AppCommandType.user,
@@ -380,13 +393,14 @@ class AutoSync(commands.Cog):
             try:
                 user = self.bot.get_user(oid) or \
                     await self.bot.fetch_user(oid)
-                await user.send(text[:1900])
+                await user.send(embed=_embed(text[:1900]))
             except Exception as exc:
                 # One owner's closed DMs must not block the rest,
                 # but the failure is logged, never swallowed.
                 _log_failure("dm_owner", exc)
 
     async def _startup_auto_sync(self):
+        prefix = '!'
         try:
             await self.bot.wait_until_ready()
             await asyncio.sleep(10)
@@ -411,11 +425,21 @@ class AutoSync(commands.Cog):
                     return (stamp, record.get("stamp", ""),
                             record.get("at", 0) or 0)
 
+            get_prefixes = getattr(self.bot, "get_valid_prefixes",
+                                   None)
+            if callable(get_prefixes):
+                try:
+                    prefixes = await get_prefixes()
+                    if prefixes:
+                        prefix = prefixes[0]
+                except Exception as exc:
+                    _log_failure("prefix", exc)
+
             async def _do_sync(_stamp):
                 # Stamp is refreshed inside the lock; the value
                 # the decision loop computed may be stale by the
                 # time a queued manual sync finishes.
-                return await self._run_sync()
+                return await self._run_sync(prefix=prefix)
 
             action, detail = await sync_core.startup_auto_sync(
                 fetch_state=_fetch, clock=time.time,
@@ -439,15 +463,17 @@ class AutoSync(commands.Cog):
                 f"{type(exc).__name__}: "
                 f"{sync_core.sanitize_error_text(exc)}). "
                 "Stamp not updated; next restart retries. "
-                "`[p]autosync now` to force.")
+                f"`{prefix}autosync now` to force.")
 
-    async def _reply(self, ctx, text):
+    async def _reply(self, ctx, text, embed=False):
         text = text[:1900]
+        kwargs = {"embed": _embed(text)} if embed else {}
         if ctx.interaction:
-            await ctx.send(text, ephemeral=True)
+            await ctx.send(None if embed else text,
+                           ephemeral=True, **kwargs)
             return
         try:
-            await ctx.author.send(text)
+            await ctx.author.send(None if embed else text, **kwargs)
         except Exception as exc:
             # Prefix invocation with closed DMs (Forbidden):
             # log it and fall back to a channel note that does
@@ -473,9 +499,9 @@ class AutoSync(commands.Cog):
 
     async def _reply_pages(self, ctx, pages):
         for page in pages:
-            await self._reply(ctx, page)
+            await self._reply(ctx, page, embed=True)
 
-    async def _status_pages(self):
+    async def _status_pages(self, prefix='!'):
         # One consistent snapshot under the lock: filters,
         # policy, record, plan and outside-filter publication
         # all describe the same moment, even if a sync or config
@@ -588,7 +614,7 @@ class AutoSync(commands.Cog):
                 remote_only=remote_only,
                 remote_status=remote_status,
                 first_run_removals=first_run_removals,
-                unknown_inputs=unknown_inputs)
+                unknown_inputs=unknown_inputs, prefix=prefix)
 
     async def _status_text(self):
         """First status page (warnings/recovery first)."""
@@ -601,14 +627,16 @@ class AutoSync(commands.Cog):
         """Slash auto-sync status. See subcommands: status, now,
         include, exclude, set."""
         await self._defer(ctx)
-        await self._reply_pages(ctx, await self._status_pages())
+        await self._reply_pages(
+            ctx, await self._status_pages(getattr(ctx, 'prefix', None) or '!'))
 
     @autosync.command(name="status",
                       description="Slash auto-sync status (owner)")
     @commands.is_owner()
     async def autosync_status(self, ctx):
         await self._defer(ctx)
-        await self._reply_pages(ctx, await self._status_pages())
+        await self._reply_pages(
+            ctx, await self._status_pages(getattr(ctx, 'prefix', None) or '!'))
 
     @autosync.command(name="now",
                       description="Force sync now; enable policy still applies (owner)")
@@ -616,7 +644,8 @@ class AutoSync(commands.Cog):
     async def autosync_now(self, ctx):
         await self._defer(ctx)
         try:
-            result = await self._run_sync(force=True)
+            result = await self._run_sync(
+                force=True, prefix=getattr(ctx, 'prefix', None) or '!')
         except sync_core.RemovalPreviewRequired as exc:
             result = str(exc)
         except Exception as exc:
@@ -624,7 +653,7 @@ class AutoSync(commands.Cog):
                 f"Slash sync FAILED ({type(exc).__name__}: "
                 f"{sync_core.sanitize_error_text(exc)}). "
                 "Stamp not updated.")
-        await self._reply(ctx, result)
+        await self._reply(ctx, result, embed=True)
 
     @autosync.command(
         name="include",
@@ -665,7 +694,8 @@ class AutoSync(commands.Cog):
                         if action == "clear" else
                         f"Include packages={pkgs} "
                         f"prefixes={prefixes}.")
-                text += (" Applies on `[p]autosync now` or next "
+                text += (f" Applies on `{getattr(ctx, 'prefix', None) or '!'}"
+                         "autosync now` or next "
                          "restart.")
         await self._reply(ctx, text)
 
@@ -702,7 +732,8 @@ class AutoSync(commands.Cog):
                 text = ("Exclude filter cleared."
                         if action == "clear" else
                         f"Excluded: {pkgs}.")
-                text += (" Applies on `[p]autosync now` or next "
+                text += (f" Applies on `{getattr(ctx, 'prefix', None) or '!'}"
+                         "autosync now` or next "
                          "restart.")
         await self._reply(ctx, text)
 
@@ -735,4 +766,5 @@ class AutoSync(commands.Cog):
             await getattr(self.config, setting).set(parsed)
         await self._reply(
             ctx, f"{setting} = {str(parsed).lower()}. "
-            "Applies on `[p]autosync now` or next restart.")
+            f"Applies on `{getattr(ctx, 'prefix', None) or '!'}"
+            "autosync now` or next restart.")

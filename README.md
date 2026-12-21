@@ -12,7 +12,7 @@ sequences. Install either or both — they are independent.
 
 | Cog | Version | What it does |
 |---|---|---|
-| **autosync** | 1.5.0 | Enable + sync slash/hybrid commands on startup when the build changes — safely, preserving commands you deliberately disabled |
+| **autosync** | 1.5.1 | Enable + sync slash/hybrid commands on startup when the build changes — safely, preserving commands you deliberately disabled |
 | **batch** | 1.4.0 | Run several commands from one message, one per line, with per-line permission fidelity, adverse-action exclusion, and a `--dry-run` preview |
 
 ## Install
@@ -39,7 +39,7 @@ Manual install: copy `autosync/` and/or `batch/` into a cog path,
 
 ---
 
-## autosync — deploy unification (1.5.0)
+## autosync — deploy unification (1.5.1)
 
 Stop typing `[p]slash enablecog <cog>` + `[p]slash sync` after
 every deploy. On startup, if the version stamp changed since the

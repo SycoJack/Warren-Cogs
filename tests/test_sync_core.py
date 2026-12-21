@@ -684,14 +684,14 @@ def test_format_truncation_and_status_completeness():
     assert len(result) <= 1900
     assert "outside the package filter remain published" in result
 
-    status = sc.format_sync_status(
+    status = "\n".join(sc.format_sync_status_pages(
         current_stamp="cur", last_stamp="last", last_at=123,
         last_result="done", last_error="RuntimeError: boom",
         enable_new=True, allow_reenable=False, notify_owner=False,
         include_packages=["foo"], include_prefixes=["bar_"],
         exclude_packages=["baz"], proposed=["newcmd"],
         preserved=["offcmd"], to_enable=["sooncmd"],
-        outside_published=["outsidecmd"])
+        outside_published=["outsidecmd"]))
     for needle in ("cur", "last", "done", "Last error: RuntimeError: boom",
                    "enable_new: true", "allow_reenable: false",
                    "notify_owner: false", "include=['foo']",
@@ -704,8 +704,8 @@ def test_format_truncation_and_status_completeness():
         assert needle in status, needle
     assert len(status) <= 1900
     # Empty states are explicit, not omitted.
-    empty = sc.format_sync_status(
-        current_stamp="c", last_stamp="", last_at=None, last_result="")
+    empty = "\n".join(sc.format_sync_status_pages(
+        current_stamp="c", last_stamp="", last_at=None, last_result=""))
     for needle in ("Last error: none", "notify_owner: true",
                    "Proposed (awaiting enable_new): none",
                    "Will enable on next sync: none",
@@ -798,6 +798,16 @@ def _load_autosync_cog():
         message = MESSAGE
 
     discord_mod.AppCommandType = _AppCommandType
+
+    class _Embed:
+        def __init__(self, description="", color=None):
+            self.description = description
+            self.color = color
+
+        def __str__(self):
+            return self.description
+
+    discord_mod.Embed = _Embed
     redbot_mod = types.ModuleType("redbot")
     redbot_mod.core = core_mod
     saved = {k: sys.modules.get(k)
@@ -848,7 +858,7 @@ def test_cog_registration_no_var_positional():
     assert cog.config.store["allow_reenable"] is False
     assert cog.config.store["notify_owner"] is True
     assert cog.config.store["allow_global_removal"] is False
-    assert AutoSync.__init__.__globals__["__version__"] == "1.5.0"
+    assert AutoSync.__init__.__globals__["__version__"] == "1.5.1"
     # Docstrings document show-vs-clear and preview behavior.
     include_doc = group.subcommands["include"].callback.__doc__
     exclude_doc = group.subcommands["exclude"].callback.__doc__
@@ -920,10 +930,11 @@ class FakeUser:
         self.sent = []
         self.fail = fail
 
-    async def send(self, text):
+    async def send(self, text=None, embed=None):
         if self.fail:
             raise Forbidden("Cannot send messages to this user")
-        self.sent.append(text)
+        self.sent.append(
+            embed.description if embed is not None else text)
 
 
 class FakeCtx:
@@ -932,8 +943,10 @@ class FakeCtx:
         self.interaction = interaction
         self.sent = []
 
-    async def send(self, text, ephemeral=False):
-        self.sent.append((text, ephemeral))
+    async def send(self, text=None, ephemeral=False, embed=None):
+        self.sent.append((
+            embed.description if embed is not None else text,
+            ephemeral))
 
     async def defer(self, ephemeral=False):
         pass
@@ -1192,7 +1205,7 @@ def test_shell_failure_records_last_error_and_status():
         assert "missing expected" in record["last_error"]
         # Status is complete: filters, notify, proposed/
         # preserved, outside-filter published, last error.
-        status = await cog._status_text()
+        status = "\n".join(await cog._status_pages())
         for needle in ("include=['foo']", "notify_owner: true",
                        "Proposed (awaiting enable_new):",
                        "Preserved disabled",
@@ -1211,12 +1224,13 @@ def test_shell_failure_records_last_error_and_status():
 
 
 def test_status_long_last_error_keeps_policy_fields():
-    status = sc.format_sync_status(
+    pages = sc.format_sync_status_pages(
         current_stamp="cur", last_stamp="last", last_at=123,
         last_result="x" * 1800, last_error="y" * 1800,
         enable_new=True, include_packages=["foo"],
         outside_published=["outsidecmd"])
-    assert len(status) <= 1900
+    assert all(len(page) <= 1900 for page in pages)
+    status = "\n".join(pages)
     for needle in ("enable_new: true", "Filters:",
                    "Published outside filter: 1: outsidecmd",
                    "Proposed (awaiting enable_new):"):
@@ -1451,7 +1465,7 @@ def test_shell_error_history_capped_and_sanitized():
         assert record["last_error_record"]["phase"] == "verify"
         assert "missing expected" in record["last_error"]
         assert record["stamp"] == "old"
-        status = await cog._status_text()
+        status = "\n".join(await cog._status_pages())
         assert "Sync journal: none" in status
         assert "allow_global_removal: false" in status
 
@@ -1753,27 +1767,55 @@ def test_status_completeness_remote_and_counts():
     # even with a verbose last error/result.
     for needle in ("Discord-only commands: 1: stray",
                    "sync refuses",
-                   "Published outside filter: 1: outsidecmd",
-                   "Sync journal:"):
+                   "Published outside filter: 1: outsidecmd"):
         assert needle in pages[0], needle
     # Details paginate in full instead of truncating away.
     status = "\n".join(pages)
-    for needle in ("Selected packages: foo, autosync",
+    for needle in ("Sync journal:",
+                   "Selected packages: foo, autosync",
                    "enabled commands: 7",
                    "baseline: not established",
                    "Error history: 3 recorded",
                    "enable_new: true", "Filters:"):
         assert needle in status, needle
-    unknown = sc.format_sync_status(
+    unknown = "\n".join(sc.format_sync_status_pages(
         current_stamp="c", last_stamp="", last_at=None,
         last_result="",
-        remote_status="unknown: fetch failed (RuntimeError)")
+        remote_status="unknown: fetch failed (RuntimeError)"))
     assert "Discord-only commands: unknown" in unknown
-    checked = sc.format_sync_status(
+    checked = "\n".join(sc.format_sync_status_pages(
         current_stamp="c", last_stamp="", last_at=None,
-        last_result="", remote_status="checked")
+        last_result="", remote_status="checked"))
     assert "Discord-only commands: 0 (none; checked Discord)" \
         in checked
+
+
+def test_human_readable_summary_and_prefix():
+    """Summary first, stamps collapsed, real prefix, no [p]."""
+    stamp = ("1.5.1+unknown|autosync,batch,core|"
+             "def:c3911480cd57|pol:en1re0")
+    result = sc.format_sync_result(
+        stamp=stamp, enabled=19, synced=19, newly_enabled=1,
+        cogs=["autosync", "batch"], preserved=["autosync"],
+        proposed=["newcmd"], prefix="!!")
+    assert result.startswith("✅ **Slash commands synced**")
+    assert "19 command(s) synced" in result
+    assert "||Stamp:" in result and "[p]" not in result
+    assert "`!!autosync set enable_new true`" in result
+    pages = sc.format_sync_status_pages(
+        current_stamp=stamp, last_stamp=stamp, last_at=1797788381,
+        last_result=result, enable_new=True,
+        selected_packages=["autosync", "batch"], enabled_count=19,
+        preserved=["autosync"], remote_status="checked",
+        prefix="!!")
+    assert "✅ **Up to date**" in pages[0]
+    assert "No warnings" in pages[0]
+    assert "Auto-enable new commands: **on**" in pages[0]
+    assert stamp not in pages[0]  # full stamp only in details
+    assert any(stamp in page for page in pages[1:])
+    assert all("[p]" not in page for page in pages)
+    assert sc.short_stamp(stamp) == \
+        "1.5.1+unknown · 3 packages · def c3911480 · en1re0"
 
 
 # --- A5: cancellation at every await --------------------------------
@@ -2262,8 +2304,8 @@ def test_status_warnings_first_paginate_unknown():
     assert all(len(page) <= 1900 for page in pages)
     first = pages[0]
     for needle in ("Sync journal: needs_reconcile",
-                   "WARNING: a journaled sync",
-                   "WARNING: unknown input(s): enabled commands",
+                   "a journaled sync needs reconciliation",
+                   "unknown input(s): enabled commands",
                    "first-run removal preview: 2 command(s)",
                    "demo", "Inspect (type 2)",
                    "Discord-only commands: 1: stray",
@@ -2348,9 +2390,12 @@ def test_shell_status_unknown_inputs_and_defer():
                 async def defer(self, ephemeral=False):
                     events.append(("defer", ephemeral))
 
-                async def send(self, text, ephemeral=False):
+                async def send(self, text=None, ephemeral=False,
+                               embed=None):
                     events.append(("send", ephemeral))
-                    self.sent.append((text, ephemeral))
+                    self.sent.append((
+                        embed.description if embed is not None
+                        else text, ephemeral))
 
             ctx = RecordingCtx(interaction=object())
             task = asyncio.ensure_future(
@@ -2417,7 +2462,7 @@ def test_host_logs_phase_class_only():
             cog = AutoSync(bot)
 
             class ExplodingUser:
-                async def send(self, text):
+                async def send(self, text=None, embed=None):
                     try:
                         raise ValueError(
                             f"inner Authorization: Bearer {secret}")

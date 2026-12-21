@@ -1138,7 +1138,7 @@ def removal_keys(remote_keys, outgoing_keys):
                   key=lambda k: (str(k[0]), k[1]))
 
 
-def _removal_preview_message(removals, remote_error=None):
+def _removal_preview_message(removals, remote_error=None, prefix='!'):
     if removals is None:
         return (
             "First-run removal preview: could not fetch "
@@ -1146,10 +1146,10 @@ def _removal_preview_message(removals, remote_error=None):
             + str(remote_error or "unknown error")
             + "), so what the first sync would remove is "
             "unknown. Nothing was written. Retry when Discord "
-            "is reachable, check `[p]autosync status`, or "
+            f"is reachable, check `{prefix}autosync status`, or "
             "confirm removals with "
-            "`[p]autosync set allow_global_removal true` then "
-            "`[p]autosync now`.")
+            f"`{prefix}autosync set allow_global_removal true` then "
+            f"`{prefix}autosync now`.")
     names = ", ".join(_display_key(k) for k in removals)
     return (
         f"First-run removal preview: publishing now would "
@@ -1160,8 +1160,8 @@ def _removal_preview_message(removals, remote_error=None):
         "nothing was written. Enable the command(s) via Red's "
         "slash settings to keep them, remove them from "
         "Discord yourself, or confirm the removal with "
-        "`[p]autosync set allow_global_removal true` then "
-        "`[p]autosync now`. `[p]autosync status` shows the "
+        f"`{prefix}autosync set allow_global_removal true` then "
+        f"`{prefix}autosync now`. `{prefix}autosync status` shows the "
         "full paginated preview.")
 
 
@@ -1173,7 +1173,7 @@ async def execute_sync(*, bot, cogs_by_package, stamp, save_record,
                        save_journal=None, pending_journal=None,
                        allow_global_removal=False, clock=time.time,
                        app_command_types=None, record_stamp="",
-                       read_record=None):
+                       read_record=None, prefix='!'):
     """Plan under the enable policy, enable what the policy
     allows, verify, publish, and only then persist.
 
@@ -1338,14 +1338,14 @@ async def execute_sync(*, bot, cogs_by_package, stamp, save_record,
                 if not allow_global_removal:
                     raise RemovalPreviewRequired(
                         _removal_preview_message(
-                            None, type(fetch_exc).__name__),
+                            None, type(fetch_exc).__name__, prefix),
                         removals=None, before_write=True)
                 remote_pre = None
             if remote_pre is not None:
                 removals = removal_keys(remote_pre, outgoing)
                 if removals and not allow_global_removal:
                     raise RemovalPreviewRequired(
-                        _removal_preview_message(removals),
+                        _removal_preview_message(removals, prefix=prefix),
                         removals=removals, before_write=True)
                 if removals:
                     # Confirmed: the result warns with the
@@ -1392,7 +1392,7 @@ async def execute_sync(*, bot, cogs_by_package, stamp, save_record,
                     {command_key(c) for c in tree_cmds})
                 if removals_now and not allow_global_removal:
                     raise RemovalPreviewRequired(
-                        _removal_preview_message(removals_now),
+                        _removal_preview_message(removals_now, prefix=prefix),
                         removals=removals_now,
                         before_write=False)
                 if removals_now:
@@ -1458,7 +1458,7 @@ async def execute_sync(*, bot, cogs_by_package, stamp, save_record,
             first_run_removed=first_run_removed
             if allow_global_removal else (),
             first_run=not baseline_established,
-            preview_opt_in=preview_opt_in)
+            preview_opt_in=preview_opt_in, prefix=prefix)
         known = sorted({key_to_str(k) for k in known_keys or []}
                        | {key_to_str(command_key(c)) for c in roots})
         proposed_strs = sorted(
@@ -1704,74 +1704,103 @@ def _name_list(names, limit=20):
     return shown
 
 
+def short_stamp(stamp):
+    """Human-short form of a build stamp: version, package
+    count, definition-hash head, policy. Full stamp stays in
+    technical details."""
+    stamp = str(stamp or "")
+    if not stamp:
+        return "never synced"
+    parts = stamp.split("|")
+    bits = [parts[0]]
+    for part in parts[1:]:
+        if part.startswith("def:"):
+            bits.append("def " + part[4:12])
+        elif part.startswith("pol:"):
+            bits.append(part[4:])
+        elif part:
+            bits.append(f"{len(part.split(','))} packages")
+    return " · ".join(bits)
+
+
+def _on_off(value):
+    return "on" if value else "off"
+
+
 def format_sync_result(*, stamp, enabled, synced, cogs,
                        newly_enabled=0, preserved=(), proposed=(),
                        outside_published=(), first_run=False,
                        preview_opt_in=False, remote_removed=(),
-                       first_run_removed=()):
+                       first_run_removed=(), prefix="!"):
+    """Plain-language sync result: summary first, warnings
+    grouped, full stamp collapsed in a spoiler at the end.
+    Sent as an embed by the cog; also stored as last result."""
     lines = [
-        f"Slash auto-sync done: {synced} command(s) synced, "
-        f"{enabled} enabled ({newly_enabled} newly) across "
-        f"{len(cogs)} cog package(s) ({', '.join(cogs) or 'none'}). "
-        f"Stamp {stamp}."]
+        "✅ **Slash commands synced**",
+        f"{synced} command(s) synced · {enabled} enabled"
+        + (f" ({newly_enabled} newly)" if newly_enabled else "")
+        + f" · {len(cogs)} package(s)",
+    ]
+    if cogs:
+        lines.append("Packages: " + _name_list(cogs, limit=14))
+    warnings = []
     if first_run_removed:
-        # Confirmed first-run removals: exact
-        # remote-minus-outgoing set, early so truncation
-        # cannot cut the warning.
-        lines.append(
-            f"WARNING: {len(first_run_removed)} command(s) "
-            "were removed from Discord by this first sync "
-            "(exact remote-minus-outgoing set; "
-            "allow_global_removal confirmed the removal): "
-            + ", ".join(sorted(first_run_removed)) + ".")
+        warnings.append(
+            f"⚠️ {len(first_run_removed)} command(s) were removed "
+            "from Discord by this first sync (exact "
+            "remote-minus-outgoing set; allow_global_removal "
+            "confirmed the removal): "
+            + ", ".join(sorted(first_run_removed)))
     if remote_removed:
-        lines.append(
-            f"WARNING: {len(remote_removed)} command(s) that "
-            "existed only on Discord were removed by this sync "
-            "(allow_global_removal is on): "
-            + _name_list(remote_removed) + ".")
+        warnings.append(
+            f"⚠️ {len(remote_removed)} command(s) that existed "
+            "only on Discord were removed by this sync "
+            "(allow_global_removal "
+            "is on): " + _name_list(remote_removed))
     if outside_published:
-        # Early, so truncation cannot cut the warning: filters
-        # constrain enablement, not global publication.
-        lines.append(
-            f"WARNING: {len(outside_published)} already-enabled "
+        warnings.append(
+            f"⚠️ {len(outside_published)} already-enabled "
             "command(s) outside the package filter remain "
-            "published (tree.sync publishes all enabled commands "
-            "globally; filters only control what AutoSync enables "
-            "and verifies): " + _name_list(outside_published)
+            "published "
+            "(filters control what AutoSync enables/verifies, "
+            "not global publication): "
+            + _name_list(outside_published)
             + ". Disable via Red's slash settings if unwanted.")
+    if warnings:
+        lines += ["", "**Warnings**"] + warnings
+    notes = []
     if first_run and proposed:
-        lines.append(
-            "First run preview: nothing new was enabled. "
-            "Proposed (currently disabled, left as-is): "
-            + _name_list(proposed) + ".")
+        notes.append(
+            "👀 First run preview — nothing new was enabled. "
+            "Proposed: " + _name_list(proposed))
         if preview_opt_in:
-            lines.append(
-                "An enable opt-in is already on, but the preview "
-                "comes first: the next restart or "
-                "`[p]autosync now` will apply it to the proposed "
-                "list.")
+            notes.append(
+                f"Opt-in is already on, but the preview comes "
+                f"first; next restart or "
+                f"`{prefix}autosync now` applies it.")
     elif proposed:
-        lines.append(
-            "Proposed new command(s) left disabled (enable_new "
-            "is off): " + _name_list(proposed) + ".")
+        notes.append(
+            "👀 Proposed new command(s) left disabled "
+            "(enable_new is off): " + _name_list(proposed))
     if proposed and not preview_opt_in:
-        lines.append(
-            "To auto-enable proposed/new commands: "
-            "`[p]autosync set enable_new true` then "
-            "`[p]autosync now`.")
+        notes.append(
+            f"To auto-enable: `{prefix}autosync set enable_new "
+            f"true`, then `{prefix}autosync now`.")
     if preserved:
-        lines.append(
-            "Preserved disabled (you disabled these; not "
-            "re-enabled): " + _name_list(preserved) + ". "
-            "To allow re-enabling: "
-            "`[p]autosync set allow_reenable true`.")
+        notes.append(
+            "🔒 Preserved disabled (you disabled these): "
+            + _name_list(preserved)
+            + f". To allow re-enabling: `{prefix}autosync set "
+              "allow_reenable true`.")
+    if notes:
+        lines += ["", "**Notes**"] + notes
+    lines += ["", f"||Stamp: `{stamp}`||"]
     return "\n".join(lines)[:1900]
 
 
 def format_already_synced(stamp):
-    return (f"{ALREADY_SYNCED_PREFIX} for stamp {stamp}; "
-            "nothing to do.")
+    return (f"{ALREADY_SYNCED_PREFIX} — nothing to do.\n"
+            f"||Stamp: `{stamp}`||")
 
 
 def _wrap_status_line(line, limit):
@@ -1840,19 +1869,15 @@ def format_sync_status_pages(*, current_stamp, last_stamp, last_at,
                              remote_only=(),
                              remote_status="not checked",
                              first_run_removals=(),
-                             unknown_inputs=()):
-    """Status as a list of <=1900-char pages (A7).
-
-    Recovery state and removal warnings come first — journal,
-    first-run removal preview (exact remote-minus-outgoing
-    set), Discord-only commands, outside-filter publication,
-    unreadable inputs — with counts, so the first page always
-    carries what the owner must act on no matter how large the
-    package/filter/name lists are. Details follow and paginate
-    in full instead of truncating. ``proposed``/``to_enable``/
-    ``preserved``/``outside_published`` may be None, meaning
-    the input they derive from was unreadable: they render as
-    unknown, never as empty/none."""
+                             unknown_inputs=(), prefix="!"):
+    """Status pages: page 1 is a plain summary (state, warnings
+    that need action, settings, next-sync plan); technical
+    details (full stamps, filters, journal, last result/error)
+    follow on later pages, paginated in full. Zero/none noise
+    is omitted from the summary but kept in details.
+    ``proposed``/``to_enable``/``preserved``/
+    ``outside_published`` may be None (unreadable input):
+    rendered unknown, never empty."""
     def _full(names):
         return ", ".join(sorted(names or []))
 
@@ -1862,39 +1887,39 @@ def format_sync_status_pages(*, current_stamp, last_stamp, last_at,
                     "unreadable; not empty)")
         return label + ": " + (_full(names) if names else "none")
 
+    error_text = format_error_record(last_error) \
+        if isinstance(last_error, dict) else str(last_error or "")
+
+    # --- warnings that need action (summary) ---
     warnings = []
-    # Recovery state first.
-    warnings.append(f"Sync journal: {journal_summary(journal)}")
     if journal_pending(journal):
         warnings.append(
-            "WARNING: a journaled sync needs reconciliation; "
-            "the next sync reconciles before new work.")
+            f"⚠️ Sync journal: {journal_summary(journal)} — a "
+            "journaled sync needs reconciliation; the next sync "
+            "reconciles before new work.")
     if unknown_inputs:
         warnings.append(
-            "WARNING: unknown input(s): "
-            + ", ".join(unknown_inputs)
-            + " unreadable — affected fields below are unknown, "
-              "not empty. Sync fails closed on unreadable "
-              "enabled state.")
+            "⚠️ unknown input(s): " + ", ".join(unknown_inputs)
+            + " unreadable — affected fields are unknown, not "
+              "empty. Sync fails closed on unreadable enabled "
+              "state.")
     if first_run_removals:
         warnings.append(
-            f"WARNING: first-run removal preview: "
+            f"⚠️ first-run removal preview: "
             f"{len(first_run_removals)} command(s) would be "
             "removed from Discord by the first sync (exact "
             "remote-minus-outgoing set): "
             + _full(first_run_removals)
-            + ". With no local baseline these cannot be told "
-              "apart from a missing enablement record"
-            + ("; allow_global_removal is on, so the next "
-               "sync will remove them."
-               if allow_global_removal else
-               "; the first sync refuses before any write "
-               "until you enable them via Red, remove them "
-               "from Discord, or confirm with "
-               "`[p]autosync set allow_global_removal true`."))
+            + ("; allow_global_removal is on, so the next sync "
+               "will remove them." if allow_global_removal else
+               "; the first sync refuses before any write until "
+               "you enable them via Red, remove them from "
+               "Discord, or confirm with "
+               f"`{prefix}autosync set allow_global_removal "
+               "true`."))
     if remote_only:
         warnings.append(
-            f"Discord-only commands: {len(remote_only)}: "
+            f"⚠️ Discord-only commands: {len(remote_only)}: "
             + _full(remote_only)
             + " — published on Discord with no loaded cog; a "
               "global sync would remove them"
@@ -1902,40 +1927,89 @@ def format_sync_status_pages(*, current_stamp, last_stamp, last_at,
                "will)" if allow_global_removal else
                " (sync refuses until their cog is loaded or "
                "allow_global_removal is set)"))
-    elif remote_status == "checked":
-        warnings.append(
-            "Discord-only commands: 0 (none; checked Discord)")
     elif str(remote_status).startswith("unknown"):
         warnings.append(
-            "Discord-only commands: unknown (" + str(remote_status)
-            + "; sync refuses until Discord's published set "
-              "can be fetched, unless allow_global_removal)")
-    else:
-        warnings.append("Discord-only commands: not checked")
+            "⚠️ Discord-only commands: unknown ("
+            + str(remote_status)
+            + "; sync refuses until Discord's published set can "
+              "be fetched, unless allow_global_removal)")
     if outside_published is None:
         warnings.append(
-            "Published outside filter: unknown (enabled-command "
-            "list unreadable; not none)")
-    else:
+            "⚠️ Published outside filter: unknown "
+            "(enabled-command list unreadable; not none)")
+    elif outside_published:
         warnings.append(
-            f"Published outside filter: {len(outside_published)}"
-            + (": " + _full(outside_published)
-               + " — already enabled and published globally; "
-                 "disable via Red's slash settings if unwanted"
-               if outside_published else " (none)"))
-    error_text = format_error_record(last_error) \
-        if isinstance(last_error, dict) else str(last_error or "")
+            f"⚠️ Published outside filter: "
+            f"{len(outside_published)}: "
+            + _full(outside_published)
+            + " — already enabled and published globally; "
+              "disable via Red's slash settings if unwanted")
     if error_text:
-        # Recovery state first, but a verbose error must not
-        # push policy/filter/plan fields off the first page:
-        # summarize here, paginate the full text in details.
         warnings.append(
-            "Last error: " + error_text if len(error_text) <= 300
-            else "Last error: " + error_text[:300]
-            + "… (full text in details below)")
-    lines = ["**Slash auto-sync (owner)**"] + warnings + [
-        f"Current stamp: {current_stamp}",
-        f"Last synced stamp: {last_stamp or 'never'}",
+            "❌ Last error: " + (error_text
+                                 if len(error_text) <= 300
+                                 else error_text[:300]
+                                 + "… (full text in details)"))
+
+    # --- summary page ---
+    up_to_date = bool(last_stamp) and \
+        current_stamp == last_stamp and not warnings
+    if warnings:
+        state = "⚠️ **Needs attention**"
+    elif up_to_date:
+        state = "✅ **Up to date**"
+    elif not baseline_established:
+        state = "👀 **First run pending** — next sync is a preview"
+    else:
+        state = "⏳ **Sync pending** — build changed since last sync"
+    summary = ["🔄 **AutoSync status**", state]
+    facts = []
+    if enabled_count is not None:
+        facts.append(f"**{enabled_count}** commands enabled")
+    if selected_packages:
+        facts.append(f"{len(selected_packages)} package(s)")
+    if last_at:
+        try:
+            facts.append(f"last synced <t:{int(float(last_at))}:R>")
+        except (TypeError, ValueError):
+            facts.append(f"last synced {last_at}")
+    else:
+        facts.append("never synced")
+    summary.append(" · ".join(facts))
+    if selected_packages:
+        summary.append("Packages: "
+                       + _name_list(selected_packages, limit=14))
+    if warnings:
+        summary += ["", "**Warnings**"] + warnings
+    else:
+        summary += ["", "No warnings. Journal clear, no "
+                        "Discord-only or outside-filter commands."]
+    summary += [
+        "",
+        "**Settings**",
+        f"Auto-enable new commands: **{_on_off(enable_new)}** · "
+        f"Re-enable disabled: **{_on_off(allow_reenable)}**",
+        f"Owner DMs: **{_on_off(notify_owner)}** · "
+        f"Allow global removal: **{_on_off(allow_global_removal)}**",
+        "",
+        "**Next sync**",
+        _plan_line("Proposed (awaiting enable_new)", proposed),
+        _plan_line("Will enable on next sync", to_enable),
+        _plan_line("Preserved disabled (you disabled these)",
+                   preserved),
+        "",
+        f"`{prefix}autosync now` forces a sync · "
+        f"`{prefix}autosync set <setting> true/false` changes "
+        "settings · details on the next page(s).",
+    ]
+
+    # --- technical details (full, paginated) ---
+    details = [
+        "🛠️ **AutoSync technical details**",
+        f"Current stamp: {current_stamp} "
+        f"({short_stamp(current_stamp)})",
+        f"Last synced stamp: {last_stamp or 'never'} "
+        f"({short_stamp(last_stamp)})",
         f"Last sync at: {last_at or 'never'}",
         f"enable_new: {str(bool(enable_new)).lower()} · "
         f"allow_reenable: {str(bool(allow_reenable)).lower()} · "
@@ -1958,25 +2032,38 @@ def format_sync_status_pages(*, current_stamp, last_stamp, last_at,
         "(empty include = all loaded cogs; this cog is always "
         "selected; filters control what AutoSync enables/verifies, "
         "not global publication)",
-        _plan_line("Proposed (awaiting enable_new)", proposed),
-        _plan_line("Will enable on next sync", to_enable),
-        _plan_line("Preserved disabled (you disabled these)",
-                   preserved),
+        f"Sync journal: {journal_summary(journal)}",
+        ("Discord-only commands: "
+         + (f"{len(remote_only)}: " + _full(remote_only)
+            if remote_only else
+            "0 (none; checked Discord)"
+            if remote_status == "checked" else
+            "unknown (" + str(remote_status) + ")"
+            if str(remote_status).startswith("unknown")
+            else "not checked")),
+        ("Published outside filter: unknown (enabled-command "
+         "list unreadable; not none)"
+         if outside_published is None else
+         f"Published outside filter: {len(outside_published)}"
+         + (": " + _full(outside_published)
+            if outside_published else " (none)")),
         f"Last result: {last_result or 'none recorded'}",
         "Last error: " + (error_text or "none"),
         f"Error history: {error_history_count} recorded "
         f"(last {ERROR_HISTORY_LIMIT} kept, sanitized; host "
         "logs are separate and record phase/error class only)",
-        "`[p]autosync now` forces sync now (enable policy still "
-        "applies). `[p]autosync set enable_new true` opts in to "
-        "auto-enabling proposed/new commands. "
-        "`[p]autosync include`/`exclude` with no argument shows "
-        "the filter; `clear` clears it.",
+        f"`{prefix}autosync now` forces sync now (enable policy "
+        f"still applies). `{prefix}autosync set enable_new true` "
+        "opts in to auto-enabling proposed/new commands. "
+        f"`{prefix}autosync include`/`exclude` with no argument "
+        "shows the filter; `clear` clears it.",
     ]
-    return _paginate_status(lines)
+    # Summary is its own page(s); details always start fresh so
+    # the summary stays scannable.
+    return _paginate_status(summary) + _paginate_status(details)
 
 
 def format_sync_status(**kwargs):
-    """First status page (warnings/recovery first). Use
-    format_sync_status_pages for the full paginated status."""
+    """Summary page only. Use format_sync_status_pages for the
+    full status including technical details."""
     return format_sync_status_pages(**kwargs)[0]
