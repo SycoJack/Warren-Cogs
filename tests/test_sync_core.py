@@ -2612,7 +2612,7 @@ def test_host_logs_phase_class_only():
                    for r in records), phase
     # No traceback logging anywhere in the shell.
     source = (Path(__file__).resolve().parents[1] / "autosync"
-              / "autosync.py").read_text()
+              / "autosync.py").read_text(encoding="utf-8")
     assert "log.exception" not in source
     # Stored history / formatted record: chained secret absent.
     try:
@@ -2777,7 +2777,7 @@ def test_shell_embed_content_fallback_and_clean_prefix():
 
     run(scenario())
     source = (Path(__file__).resolve().parents[1] / "autosync"
-              / "autosync.py").read_text()
+              / "autosync.py").read_text(encoding="utf-8")
     assert "getattr(ctx, 'prefix'" not in source
     assert 'getattr(ctx, "prefix"' not in source
     assert "= prefixes[0]" not in source
