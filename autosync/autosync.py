@@ -33,10 +33,16 @@ cleanup failure after a recorded success never rolls it back.
 
 Package filters constrain what AutoSync enables and verifies,
 not global publication: Red's tree.sync() publishes every
-enabled command, so already-enabled commands outside the filter
-remain published and are listed as a warning in status/result
-rather than silently disabled. Include/exclude with no argument
-(or `show`) displays the current filter and changes nothing;
+command in the global tree, including enabled commands outside
+the filter. Status partitions enabled/intended outside-filter
+commands by Discord's fetched published set (verified
+published / verified missing / not verified) instead of
+claiming publication from config alone, and its remedial
+guidance is generated from the same typed next-sync plan it
+displays; a sync result only claims outside-filter
+publication for commands in the actual sync result. Nothing
+outside the filter is silently disabled. Include/exclude with
+no argument (or `show`) displays the current filter and changes nothing;
 the explicit token `clear` clears it.
 
 First run / fresh config: before the first write, the exact
@@ -54,6 +60,28 @@ is separate from the cog's bounded, sanitized error history.
 Once the success record commits, cancellation propagates with
 no rollback; an ambiguous commit is verified by re-reading
 the durable record before any rollback decision.
+
+Delivery is never embed-only and never truncated: owner DMs
+and replies paginate in full (decision/counts/next step
+first, every name/warning/instruction preserved, markdown
+spans closed/reopened at page breaks, global page markers),
+each page carrying a plain one-line summary as message
+content. A closed-DM prefix reply falls back to one public
+note total, not one per page. The stored result is a bounded
+summary; the structured result_details beside it preserve
+every name set for status. Status never claims clean for an
+unchecked Discord published set (no get_commands/fetch
+surface reads "not checked", not "no Discord-only
+commands") and never claims "Up to date" from an unchanged
+stamp alone: it compares config-enabled, local-tree and
+Discord-published sets and names any drift (missing from
+Discord, enabled but missing from the tree, in-tree but not
+enabled, disabled but still published); status is read-only
+and does not sync to repair drift. Instruction prefixes use
+ctx.clean_prefix / a
+deterministic display choice from Red's prefix list (whose
+order is not a primary-prefix guarantee), never the raw
+mention form.
 """
 import asyncio
 import copy
@@ -68,7 +96,7 @@ from redbot.core import Config, commands
 from . import sync_core
 
 log = logging.getLogger("red.autosync")
-__version__ = "1.5.1"
+__version__ = "1.5.5"
 
 _SETTABLE = ("enable_new", "allow_reenable", "notify_owner",
              "allow_global_removal")
@@ -89,12 +117,15 @@ _EMBED_ERROR_COLOR = 0x9B2C2C
 
 
 def _embed(text):
-    """Wrap a formatted page/result in a grouped embed;
-    warnings/failures get the error color."""
+    """Wrap one already-paginated page in a grouped embed;
+    warnings/failures get the error color. Pages arrive
+    <=1900 chars from sync_core.paginate_message; the 4096
+    description cap here is a safety net, never the delivery
+    length limit."""
     bad = any(mark in text for mark in
               ("FAILED", "⚠️", "❌", "Needs attention"))
     return discord.Embed(
-        description=text[:4096],
+        description=sync_core.truncate_message(text, 4096),
         color=_EMBED_ERROR_COLOR if bad else _EMBED_COLOR)
 
 
@@ -320,7 +351,8 @@ class AutoSync(commands.Cog):
                             for k in record.get("proposed") or []]
 
                 async def _save(saved_stamp, result, known_strs,
-                                proposed_strs):
+                                proposed_strs,
+                                result_details=None):
                     # One atomic write: success record saved
                     # and journal cleared together (the new
                     # record has no journal key). Core's later
@@ -329,7 +361,12 @@ class AutoSync(commands.Cog):
                     nonlocal record
                     updated = {
                         "stamp": saved_stamp, "at": time.time(),
-                        "result": result, "known": known_strs,
+                        # Bounded display summary; the full
+                        # structured history rides beside it in
+                        # the same atomic write.
+                        "result": result,
+                        "result_details": result_details or {},
+                        "known": known_strs,
                         "proposed": proposed_strs,
                         "last_error": "", "last_error_at": 0,
                         "error_history": list(
@@ -386,17 +423,60 @@ class AutoSync(commands.Cog):
             self._sync_generation += 1
             return result
 
+    async def _resolve_prefix(self, ctx=None):
+        """Prefix to show in instructions. From a context, the
+        *clean* prefix (a mention invocation reads ``@BotName``,
+        never the raw ``<@id>`` of ctx.prefix). Slash contexts
+        have no prefix, and startup has no context: fall back
+        to Red's valid-prefix list via display_prefix (Red
+        gives no primary-prefix guarantee — list order is
+        storage/matching order, mentions appended — so
+        prefixes[0] is not assumed primary). '!' only when
+        nothing is determinable."""
+        clean = None
+        if ctx is not None:
+            try:
+                clean = getattr(ctx, "clean_prefix", None)
+            except Exception:
+                clean = None  # display string; never fatal
+        if clean:
+            return clean
+        get_prefixes = getattr(self.bot, "get_valid_prefixes",
+                               None)
+        if callable(get_prefixes):
+            try:
+                return sync_core.display_prefix(
+                    await get_prefixes())
+            except Exception as exc:
+                _log_failure("prefix", exc)
+        return "!"
+
     async def _dm_owner(self, text):
+        """DM every owner the full text, paginated — never
+        truncated to one message. Each page carries the plain
+        one-line summary (plus page marker) as content, full
+        page in the embed. One owner's closed DMs stop that
+        owner's remaining pages (logged) without blocking the
+        other owners."""
         if not await self.config.notify_owner():
             return
+        pages = sync_core.paginate_message(text)
+        summary = sync_core.plain_summary(text)
         for oid in (getattr(self.bot, "owner_ids", None) or []):
             try:
                 user = self.bot.get_user(oid) or \
                     await self.bot.fetch_user(oid)
-                await user.send(embed=_embed(text[:1900]))
+                for index, page in enumerate(pages):
+                    content = summary
+                    if len(pages) > 1:
+                        content += (f" (page {index + 1}/"
+                                    f"{len(pages)})")
+                    await user.send(content, embed=_embed(page))
             except Exception as exc:
-                # One owner's closed DMs must not block the rest,
-                # but the failure is logged, never swallowed.
+                # One owner's closed DMs must not block the
+                # rest, but the failure is logged, never
+                # swallowed, and remaining pages to that owner
+                # are not attempted into closed DMs.
                 _log_failure("dm_owner", exc)
 
     async def _startup_auto_sync(self):
@@ -425,15 +505,9 @@ class AutoSync(commands.Cog):
                     return (stamp, record.get("stamp", ""),
                             record.get("at", 0) or 0)
 
-            get_prefixes = getattr(self.bot, "get_valid_prefixes",
-                                   None)
-            if callable(get_prefixes):
-                try:
-                    prefixes = await get_prefixes()
-                    if prefixes:
-                        prefix = prefixes[0]
-                except Exception as exc:
-                    _log_failure("prefix", exc)
+            # Not prefixes[0]: Red's list order is not a
+            # primary-prefix guarantee (see _resolve_prefix).
+            prefix = await self._resolve_prefix()
 
             async def _do_sync(_stamp):
                 # Stamp is refreshed inside the lock; the value
@@ -453,7 +527,9 @@ class AutoSync(commands.Cog):
                 await self._dm_owner(detail)
         except asyncio.CancelledError:
             raise
-        except sync_core.RemovalPreviewRequired as exc:
+        except sync_core.DetailedRefusal as exc:
+            # Preview/global-removal refusal: DM the full
+            # paginated decision, never a truncated line.
             _log_failure("removal_preview", exc)
             await self._dm_owner(str(exc))
         except Exception as exc:
@@ -465,29 +541,66 @@ class AutoSync(commands.Cog):
                 "Stamp not updated; next restart retries. "
                 f"`{prefix}autosync now` to force.")
 
-    async def _reply(self, ctx, text, embed=False):
-        text = text[:1900]
-        kwargs = {"embed": _embed(text)} if embed else {}
+    async def _reply(self, ctx, text, embed=False,
+                     summary=None, page_label=None):
+        """Deliver the full text, paginated — never truncated
+        to one message. Interaction: ephemeral pages. Prefix:
+        DM pages; on any DM failure (closed DMs), exactly one
+        public fallback note that leaks none of the reply
+        text, and no further pages are attempted. Returns
+        True when every page was delivered."""
+        pages = sync_core.paginate_message(text)
+        headline = summary or sync_core.plain_summary(text)
         if ctx.interaction:
-            await ctx.send(None if embed else text,
-                           ephemeral=True, **kwargs)
-            return
+            for index, page in enumerate(pages):
+                if embed:
+                    content = headline
+                    label = page_label
+                    if label is None and len(pages) > 1:
+                        label = (f"(page {index + 1}/"
+                                 f"{len(pages)})")
+                    if label:
+                        content += " " + label
+                    await ctx.send(content, ephemeral=True,
+                                   embed=_embed(page))
+                else:
+                    await ctx.send(page, ephemeral=True)
+            return True
+        delivered = 0
         try:
-            await ctx.author.send(None if embed else text, **kwargs)
+            for index, page in enumerate(pages):
+                if embed:
+                    content = headline
+                    label = page_label
+                    if label is None and len(pages) > 1:
+                        label = (f"(page {index + 1}/"
+                                 f"{len(pages)})")
+                    if label:
+                        content += " " + label
+                    await ctx.author.send(
+                        content, embed=_embed(page))
+                else:
+                    await ctx.author.send(page)
+                delivered += 1
         except Exception as exc:
             # Prefix invocation with closed DMs (Forbidden):
-            # log it and fall back to a channel note that does
-            # not leak the owner-only reply text in public.
+            # log it and fall back to ONE channel note that
+            # does not leak the owner-only reply text in
+            # public — however many pages remained.
             _log_failure("reply_dm", exc)
+            scope = ("the full AutoSync reply" if delivered
+                     else "the AutoSync reply")
             try:
                 await ctx.send(
-                    "I couldn't DM you the AutoSync reply (your "
-                    "DMs may be closed). Use the `/autosync` slash "
-                    "command for a private reply, or open DMs and "
-                    "retry.")
+                    f"I couldn't DM you {scope} (your DMs may "
+                    "be closed). Use the `/autosync` slash "
+                    "command for a private reply, or open DMs "
+                    "and retry.")
             except Exception as fallback_exc:
                 _log_failure("reply_fallback", fallback_exc)
                 raise
+            return False
+        return True
 
     async def _defer(self, ctx):
         """Acknowledge an interaction ephemerally before any
@@ -498,8 +611,22 @@ class AutoSync(commands.Cog):
             await ctx.defer(ephemeral=True)
 
     async def _reply_pages(self, ctx, pages):
-        for page in pages:
-            await self._reply(ctx, page, embed=True)
+        """Deliver pre-paginated pages (status) with one
+        consistent headline summary plus each page's global
+        marker. Stops at the first undeliverable page: a
+        closed-DM prefix invocation gets one public fallback
+        total from _reply, never one per page."""
+        if not pages:
+            return True
+        headline = sync_core.plain_summary(pages[0])
+        for index, page in enumerate(pages):
+            label = (f"(page {index + 1}/{len(pages)})"
+                     if len(pages) > 1 else None)
+            if not await self._reply(
+                    ctx, page, embed=True, summary=headline,
+                    page_label=label):
+                return False
+        return True
 
     async def _status_pages(self, prefix='!'):
         # One consistent snapshot under the lock: filters,
@@ -530,7 +657,6 @@ class AutoSync(commands.Cog):
                 unknown_inputs.append("enabled commands")
             if enabled is None:
                 preserved = proposed = to_enable = None
-                outside_pub = None
                 enabled_count = None
             else:
                 known = [sync_core.key_from_str(k)
@@ -543,23 +669,59 @@ class AutoSync(commands.Cog):
                     allow_reenable=allow_reenable,
                     baseline_established=baseline,
                     proposed_keys=proposed_keys)
-                preserved = [c.name
-                             for c in plan["preserved_disabled"]]
-                proposed = [c.name for c in plan["proposed_new"]]
-                to_enable = [c.name for c in plan["to_enable"]]
-                outside_pub = sync_core.outside_published(
-                    enabled, roots, outside_roots)
+                # Mirror execute_sync: a needs_reconcile
+                # journal under the recorded stamp forces its
+                # rolled-back commands back to will-enable,
+                # whatever the policy plan alone would say.
+                force_keys = sync_core.journal_force_enable_keys(
+                    record.get("journal"),
+                    record.get("stamp", ""))
+                if force_keys:
+                    for bucket in ("preserved_disabled",
+                                   "proposed_new"):
+                        moved = [
+                            c for c in plan[bucket]
+                            if sync_core.command_key(c)
+                            in force_keys]
+                        plan[bucket] = [
+                            c for c in plan[bucket]
+                            if c not in moved]
+                        plan["to_enable"].extend(moved)
+                # Typed display names: a chat-input `demo` and
+                # a user `demo` are different commands, and
+                # status guidance is matched to this plan by
+                # typed key, never by bare name.
+                def _typed(cmds):
+                    return [sync_core.display_key(
+                        sync_core.command_key(c)) for c in cmds]
+                preserved = _typed(plan["preserved_disabled"])
+                proposed = _typed(plan["proposed_new"])
+                to_enable = _typed(plan["to_enable"])
                 enabled_count = len(enabled)
             # Discord-only commands: published remotely with no
             # loaded root. Fetch failure is reported as unknown
             # (sync refuses in that state), never as none. On
             # the first run, also preview the exact
-            # remote-minus-outgoing removal set (A4).
+            # remote-minus-outgoing removal set (A4). The same
+            # fetched set feeds publication drift (WC-1):
+            # config-enabled vs local tree vs published, so an
+            # unchanged stamp cannot claim "Up to date" over
+            # commands missing from Discord or from the tree.
+            # Status stays read-only — drift is reported with a
+            # manual next step, never auto-synced away.
             remote_only = []
             first_run_removals = []
             remote_status = "not checked"
+            tree_cmds = None
+            remote = None
             get_tree = getattr(self.bot.tree, "get_commands", None)
             if callable(get_tree):
+                try:
+                    tree_cmds = list(get_tree() or [])
+                except Exception as exc:
+                    _log_failure("status_tree", exc)
+                    tree_cmds = None
+                    unknown_inputs.append("local command tree")
                 try:
                     remote = await sync_core.remote_command_keys(
                         self.bot)
@@ -572,20 +734,43 @@ class AutoSync(commands.Cog):
                         "Discord published commands")
                 else:
                     if remote is not None:
-                        remote_status = "checked"
-                        tree_cmds = get_tree()
-                        remote_only = [
-                            sync_core.display_key(k) for k in
-                            sync_core.remote_only_keys(
-                                remote, tree_cmds,
-                                list(roots) + list(outside_roots))]
-                        if not baseline:
-                            first_run_removals = [
+                        if tree_cmds is None:
+                            # Fetched, but nothing trustworthy to
+                            # compare against: not "checked".
+                            remote_status = (
+                                "unknown: local command tree "
+                                "unreadable")
+                        else:
+                            remote_status = "checked"
+                            remote_only = [
                                 sync_core.display_key(k) for k in
-                                sync_core.removal_keys(
-                                    remote,
-                                    {sync_core.command_key(c)
-                                     for c in tree_cmds or []})]
+                                sync_core.remote_only_keys(
+                                    remote, tree_cmds,
+                                    list(roots)
+                                    + list(outside_roots))]
+                            if not baseline:
+                                first_run_removals = [
+                                    sync_core.display_key(k)
+                                    for k in
+                                    sync_core.removal_keys(
+                                        remote,
+                                        {sync_core.command_key(c)
+                                         for c in tree_cmds})]
+            drift = sync_core.publication_drift(
+                enabled, tree_cmds, remote,
+                list(roots) + list(outside_roots))
+            # Outside-filter publication is judged against the
+            # fetched remote set above, never from config
+            # alone (WC-2): verified published / verified
+            # missing / not verified (remote is None).
+            outside_status = sync_core.outside_filter_status(
+                enabled, roots, outside_roots, remote)
+
+            def _drift_names(field):
+                keys = drift[field]
+                if keys is None:
+                    return None
+                return [sync_core.display_key(k) for k in keys]
             return sync_core.format_sync_status_pages(
                 current_stamp=await self._stamp_for(
                     selected, enable_new, allow_reenable),
@@ -602,7 +787,11 @@ class AutoSync(commands.Cog):
                 preserved=preserved,
                 proposed=proposed,
                 to_enable=to_enable,
-                outside_published=outside_pub,
+                outside_published=outside_status["published"],
+                outside_enabled_missing=outside_status[
+                    "missing"],
+                outside_enabled_unknown=outside_status[
+                    "unknown"],
                 journal=record.get("journal"),
                 allow_global_removal=bool(
                     await self.config.allow_global_removal()),
@@ -613,8 +802,20 @@ class AutoSync(commands.Cog):
                     record.get("error_history") or []),
                 remote_only=remote_only,
                 remote_status=remote_status,
+                missing_published=_drift_names(
+                    "missing_published"),
+                enabled_missing_tree=_drift_names(
+                    "enabled_missing_tree"),
+                tree_not_enabled=_drift_names(
+                    "tree_not_enabled"),
+                published_disabled=_drift_names(
+                    "published_disabled"),
                 first_run_removals=first_run_removals,
-                unknown_inputs=unknown_inputs, prefix=prefix)
+                unknown_inputs=unknown_inputs, prefix=prefix,
+                last_result_details=record.get(
+                    "result_details"),
+                last_error_record=record.get(
+                    "last_error_record"))
 
     async def _status_text(self):
         """First status page (warnings/recovery first)."""
@@ -628,7 +829,8 @@ class AutoSync(commands.Cog):
         include, exclude, set."""
         await self._defer(ctx)
         await self._reply_pages(
-            ctx, await self._status_pages(getattr(ctx, 'prefix', None) or '!'))
+            ctx, await self._status_pages(
+                await self._resolve_prefix(ctx)))
 
     @autosync.command(name="status",
                       description="Slash auto-sync status (owner)")
@@ -636,7 +838,8 @@ class AutoSync(commands.Cog):
     async def autosync_status(self, ctx):
         await self._defer(ctx)
         await self._reply_pages(
-            ctx, await self._status_pages(getattr(ctx, 'prefix', None) or '!'))
+            ctx, await self._status_pages(
+                await self._resolve_prefix(ctx)))
 
     @autosync.command(name="now",
                       description="Force sync now; enable policy still applies (owner)")
@@ -645,8 +848,11 @@ class AutoSync(commands.Cog):
         await self._defer(ctx)
         try:
             result = await self._run_sync(
-                force=True, prefix=getattr(ctx, 'prefix', None) or '!')
-        except sync_core.RemovalPreviewRequired as exc:
+                force=True,
+                prefix=await self._resolve_prefix(ctx))
+        except sync_core.DetailedRefusal as exc:
+            # Full paginated refusal (preview or global
+            # removal), not a sanitized/truncated line.
             result = str(exc)
         except Exception as exc:
             result = (
@@ -666,8 +872,10 @@ class AutoSync(commands.Cog):
         string, space/comma separated; trailing * = prefix, e.g.
         `foo bar*`, replacing the current filter. Filters
         control what AutoSync enables/verifies, not global
-        publication: already-enabled commands outside the filter
-        remain published and are warned about in status."""
+        publication: filtering never unpublishes an enabled
+        command, and status reports outside-filter commands
+        as verified published / verified missing / not
+        verified against Discord's fetched set."""
         await self._defer(ctx)
         try:
             action, pkgs, prefixes = sync_core.parse_filter_command(
@@ -676,6 +884,7 @@ class AutoSync(commands.Cog):
             await self._reply(ctx, f"Invalid include filter: {exc} "
                               "Nothing changed.")
             return
+        prefix = await self._resolve_prefix(ctx)
         async with self._sync_lock:
             if action == "show":
                 current_pkgs, current_prefixes = \
@@ -694,7 +903,7 @@ class AutoSync(commands.Cog):
                         if action == "clear" else
                         f"Include packages={pkgs} "
                         f"prefixes={prefixes}.")
-                text += (f" Applies on `{getattr(ctx, 'prefix', None) or '!'}"
+                text += (f" Applies on `{prefix}"
                          "autosync now` or next "
                          "restart.")
         await self._reply(ctx, text)
@@ -720,6 +929,7 @@ class AutoSync(commands.Cog):
             await self._reply(ctx, f"Invalid exclude filter: {exc} "
                               "Nothing changed.")
             return
+        prefix = await self._resolve_prefix(ctx)
         async with self._sync_lock:
             if action == "show":
                 text = (
@@ -732,7 +942,7 @@ class AutoSync(commands.Cog):
                 text = ("Exclude filter cleared."
                         if action == "clear" else
                         f"Excluded: {pkgs}.")
-                text += (f" Applies on `{getattr(ctx, 'prefix', None) or '!'}"
+                text += (f" Applies on `{prefix}"
                          "autosync now` or next "
                          "restart.")
         await self._reply(ctx, text)
@@ -764,7 +974,7 @@ class AutoSync(commands.Cog):
             return
         async with self._sync_lock:
             await getattr(self.config, setting).set(parsed)
+        prefix = await self._resolve_prefix(ctx)
         await self._reply(
             ctx, f"{setting} = {str(parsed).lower()}. "
-            f"Applies on `{getattr(ctx, 'prefix', None) or '!'}"
-            "autosync now` or next restart.")
+            f"Applies on `{prefix}autosync now` or next restart.")

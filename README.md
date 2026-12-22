@@ -12,7 +12,7 @@ sequences. Install either or both — they are independent.
 
 | Cog | Version | What it does |
 |---|---|---|
-| **autosync** | 1.5.1 | Enable + sync slash/hybrid commands on startup when the build changes — safely, preserving commands you deliberately disabled |
+| **autosync** | 1.5.5 | Enable + sync slash/hybrid commands on startup when the build changes — safely, preserving commands you deliberately disabled |
 | **batch** | 1.4.0 | Run several commands from one message, one per line, with per-line permission fidelity, adverse-action exclusion, and a `--dry-run` preview |
 
 ## Install
@@ -39,7 +39,7 @@ Manual install: copy `autosync/` and/or `batch/` into a cog path,
 
 ---
 
-## autosync — deploy unification (1.5.1)
+## autosync — deploy unification (1.5.5)
 
 Stop typing `[p]slash enablecog <cog>` + `[p]slash sync` after
 every deploy. On startup, if the version stamp changed since the
@@ -93,10 +93,12 @@ commands you deliberately disable still stay disabled.
 AutoSync re-enable known-but-disabled commands (use it to undo
 a batch of disables, then turn it back off). `[p]autosync now`
 forces sync *timing* — the enable policy always applies, so
-`now` will not resurrect a command you disabled. Note the
-reverse also holds: disabling a command with `[p]slash disable`
-removes it from Discord only after a sync, which `now` (or the
-next stamp change) performs without re-enabling it.
+`now` will not resurrect a command you disabled unless
+`allow_reenable` is on (then re-enabling it is the plan, and
+status says so). Note the reverse also holds: disabling a
+command with `[p]slash disable` removes it from Discord only
+after a sync, which `now` (or the next stamp change) performs
+without re-enabling it while `allow_reenable` is off.
 
 ### Why not just sync on every connect?
 
@@ -176,13 +178,34 @@ limit and hides failures. AutoSync instead:
   coalesce instead of double-syncing.
 - **Owner DM** — result or failure, with counts and the
   proposed/preserved lists (`notify_owner` setting).
+  Preserved commands are labelled *not re-enabled*. Delivery
+  is never embed-only: DMs and embed replies also carry a
+  plain one-line summary as message content, so the headline
+  survives embed-suppressed clients and notifications.
+  Delivery paginates in full instead of truncating: removal
+  previews, refusals and results put the decision, counts,
+  write state and next step first, then every name, warning
+  and instruction across as many pages as needed (global
+  page markers, markdown spans closed/reopened at breaks).
+  The stored result is a bounded summary; structured result
+  details beside it preserve every name set, so status
+  reconstructs the full history. A closed-DM prefix reply
+  falls back to one public note total, not one per page.
 - **Filters** — default all loaded cogs; restrict with
   `[p]autosync include`, exclude with `[p]autosync exclude`
   (syntax below). Filters constrain what AutoSync enables and
-  verifies; Discord publication is global, so commands already
-  enabled outside the filter remain published — status/result
-  list them explicitly, and AutoSync never disables them.
-  A failed sync rolls back commands it newly enabled.
+  verifies; Discord publication is global, so enabled commands
+  outside the filter that are in the tree publish with
+  everything else. Enabled/intended is not proof of
+  publication, though: status partitions outside-filter
+  commands by Discord's fetched published set — **verified
+  published**, **verified missing**, or **not verified** when
+  the fetch is unavailable — and a sync result only claims
+  outside-filter publication for commands in the actual sync
+  result (enabled outside-filter commands absent from it are
+  reported not published). AutoSync never disables them to
+  enforce a filter. A failed sync rolls back commands it newly
+  enabled.
 
 ### Commands (owner only)
 
@@ -191,13 +214,38 @@ Replies are ephemeral (slash) or DM (prefix).
 - `[p]autosync` / `[p]autosync status` / `/autosync status` —
   status: recovery state and removal warnings first (journal,
   first-run removal preview, Discord-only commands,
-  outside-filter publication, unreadable inputs shown as
-  unknown, never empty), then current/last stamp, policy
+  outside-filter publication state, unreadable inputs shown
+  as unknown, never empty), then current/last stamp, policy
   switches, selected packages, enabled count, baseline state,
   filters, proposed/will-enable/preserved lists, last
   result/error and error-history count. Details paginate in
   full across ephemeral replies instead of truncating; slow
-  interaction commands defer ephemerally before doing work
+  interaction commands defer ephemerally before doing work.
+  If Discord's published set was not fetched (no
+  `get_commands`/fetch surface), Discord-only state reads
+  **not checked** with a warning — never "up to date / no
+  warnings" for a set nobody checked. Status also compares
+  three sets — config-enabled, the local tree, and Discord's
+  published set — and names any drift: enabled/in-tree
+  commands **missing from Discord**, enabled commands
+  **missing from the local tree**, in-tree-but-not-enabled
+  commands, and disabled commands still published. An
+  unchanged stamp is only a build identity, not proof of
+  publication: "up to date" requires all three sets verified
+  matching. Every remedial instruction is generated from the
+  same typed next-sync plan status displays
+  (will-enable / preserved-disabled / proposed / not planned,
+  with the first-run preview overriding the plan), so a
+  command the plan will re-enable is never also described as
+  removed without re-enabling, and no command is both missing
+  from Discord and claimed published. Status is read-only and
+  never syncs to repair drift; run `[p]autosync now`
+  (removal guard still applies) or fix the named cause first. Instruction prefixes
+  use the invocation's clean prefix (`@BotName`, never the
+  raw `<@id>` mention); with no invocation prefix (slash,
+  startup DM) AutoSync shows the shortest textual valid
+  prefix, because Red's prefix-list order is
+  storage/matching order, not a primary-prefix guarantee
 - `[p]autosync now` — force sync now (enable policy applies)
 - `[p]autosync set enable_new <true|false>` — auto-enable new
   commands (default false)

@@ -413,7 +413,7 @@ def test_execute_sync_verify_before_stamp():
     out = run(sc.execute_sync(
         bot=bot, cogs_by_package={"x": Cog(hybrid=["a", "b"])},
         stamp="s", save_record=save))
-    assert saved == [("s", ["1:a", "1:b"], [])] and "2 command(s) synced" in out
+    assert saved == [("s", ["1:a", "1:b"], [])] and "2 published globally" in out
     assert bot.enable_calls == []  # already enabled: no re-enable
 
 
@@ -660,7 +660,11 @@ def test_execute_sync_outside_filter_published_reported():
             baseline_established=True))
         raise AssertionError("should refuse removal")
     except RuntimeError as exc:
-        assert "would be removed from Discord" in str(exc)
+        assert "Global sync refused — nothing published" \
+            in str(exc)
+        assert "1 enabled command(s) missing from the tree" \
+            in str(exc)
+        assert "Next step:" in str(exc)
         assert "outside" in str(exc)
     assert tree2.sync_calls == 0
     out2 = run(sc.execute_sync(
@@ -668,21 +672,80 @@ def test_execute_sync_outside_filter_published_reported():
         stamp="s", save_record=save, known_keys=[(1, "a")],
         outside_roots=[Cmd("outside")],
         baseline_established=True, allow_global_removal=True))
-    assert "outside" in out2 and "remain published" in out2
-    # Helper: context-menu names disambiguated by type.
+    # WC-2: enabled outside the filter but absent from the
+    # sync result is NOT published after that sync — never
+    # "remain published" from config state alone.
+    assert "outside" in out2
+    assert "not published after this sync" in out2
+    assert "remain published" not in out2
+    # Helper: publication needs sync-result evidence;
+    # context-menu names disambiguated by type.
     assert sc.outside_published(
-        {(2, "Inspect")}, [Cmd("a")], [Cmd("Inspect", type=USER)]) == \
+        {(2, "Inspect")}, [Cmd("a")],
+        [Cmd("Inspect", type=USER)]) == []
+    assert sc.outside_published(
+        {(2, "Inspect")}, [Cmd("a")],
+        [Cmd("Inspect", type=USER)],
+        [Cmd("a"), Cmd("Inspect", type=USER)]) == \
+        ["Inspect (type 2)"]
+    assert sc.outside_enabled_not_published(
+        {(2, "Inspect")}, [Cmd("a")],
+        [Cmd("Inspect", type=USER)], [Cmd("a")]) == \
         ["Inspect (type 2)"]
 
 
 def test_format_truncation_and_status_completeness():
+    # Full result: every name in every section, never capped
+    # or shrunk; delivery paginates it in full.
     long_names = [f"command_{i:03d}_with_a_long_name" for i in range(200)]
     result = sc.format_sync_result(
         stamp="s" * 100, enabled=1, synced=1, cogs=["x"],
         proposed=long_names, preserved=long_names,
         outside_published=long_names)
-    assert len(result) <= 1900
     assert "outside the package filter remain published" in result
+    assert "**Warnings**" in result and "**Notes**" in result
+    assert "Preserved disabled — not re-enabled" in result
+    assert "Proposed new command(s) left disabled" in result
+    for name in long_names:
+        # Once per section: outside, proposed, preserved.
+        assert result.count(name) == 3, name
+    pages = sc.paginate_message(result)
+    assert all(len(page) <= 1900 for page in pages)
+    joined = "\n".join(pages)
+    for name in long_names:
+        assert joined.count(name) == 3, name
+    for page in pages:
+        assert page.count("||") % 2 == 0
+        assert page.count("`") % 2 == 0
+        assert page.count("**") % 2 == 0
+    # Decision/counts/next step precede the name lists.
+    assert result.index("Next step:") < result.index("**Warnings**")
+    # A huge stamp alone paginates with the spoiler closed on
+    # every page and no stamp characters lost.
+    huge = sc.format_sync_result(
+        stamp="s" * 5000, enabled=1, synced=1, cogs=["x"],
+        preserved=["offcmd"], proposed=["newcmd"],
+        outside_published=["outsidecmd"])
+    assert "**Notes**" in huge and "offcmd" in huge
+    huge_pages = sc.paginate_message(huge)
+    assert all(len(page) <= 1900 for page in huge_pages)
+    assert sum(page.count("s") for page in huge_pages) >= 5000
+    for page in huge_pages:
+        assert page.count("||") % 2 == 0
+        assert page.count("`") % 2 == 0
+    already_pages = sc.paginate_message(
+        sc.format_already_synced("s" * 5000))
+    assert all(len(page) <= 1900 for page in already_pages)
+    assert sum(page.count("s") for page in already_pages) >= 5000
+    for page in already_pages:
+        assert page.count("||") % 2 == 0
+        assert page.count("`") % 2 == 0
+    # truncate_message still closes spoiler/code span at the
+    # cut (safety net only; delivery paginates).
+    cut = sc.truncate_message("||Stamp: `" + "x" * 5000 + "`||")
+    assert len(cut) <= 1900 and cut.endswith("`||")
+    cut2 = sc.truncate_message("run `autosync " + "y" * 5000)
+    assert len(cut2) <= 1900 and cut2.count("`") % 2 == 0
 
     status = "\n".join(sc.format_sync_status_pages(
         current_stamp="cur", last_stamp="last", last_at=123,
@@ -697,20 +760,23 @@ def test_format_truncation_and_status_completeness():
                    "notify_owner: false", "include=['foo']",
                    "prefixes=['bar_']", "exclude=['baz']",
                    "Proposed (awaiting enable_new): newcmd",
-                   "Preserved disabled (you disabled these): offcmd",
+                   "Preserved disabled — not re-enabled "
+                   "(you disabled these): offcmd",
                    "Will enable on next sync: sooncmd",
-                   "Published outside filter: 1: outsidecmd",
+                   "Published outside filter: 1 already enabled",
+                   "outsidecmd",
                    "clear"):
         assert needle in status, needle
-    assert len(status) <= 1900
     # Empty states are explicit, not omitted.
     empty = "\n".join(sc.format_sync_status_pages(
         current_stamp="c", last_stamp="", last_at=None, last_result=""))
     for needle in ("Last error: none", "notify_owner: true",
                    "Proposed (awaiting enable_new): none",
                    "Will enable on next sync: none",
-                   "Preserved disabled (you disabled these): none",
-                   "Published outside filter: 0 (none)"):
+                   "Preserved disabled — not re-enabled "
+                   "(you disabled these): none",
+                   "Published outside filter (verified in fetched "
+                   "set): 0 (none)"):
         assert needle in empty, needle
 
 
@@ -858,7 +924,7 @@ def test_cog_registration_no_var_positional():
     assert cog.config.store["allow_reenable"] is False
     assert cog.config.store["notify_owner"] is True
     assert cog.config.store["allow_global_removal"] is False
-    assert AutoSync.__init__.__globals__["__version__"] == "1.5.1"
+    assert AutoSync.__init__.__globals__["__version__"] == "1.5.5"
     # Docstrings document show-vs-clear and preview behavior.
     include_doc = group.subcommands["include"].callback.__doc__
     exclude_doc = group.subcommands["exclude"].callback.__doc__
@@ -911,7 +977,13 @@ def test_manual_auto_overlap_lock_coalesces():
         assert final["known"] == ["1:a"]
         assert final["proposed"] == []
         assert final["last_error"] == ""
-        assert auto_result == final["result"]
+        # Stored result is the bounded summary; structured
+        # details reconstruct the full delivered result.
+        assert final["result"] != auto_result
+        assert "Full names/warnings in the structured" \
+            in final["result"]
+        assert sc.format_result_details(
+            final["result_details"]) == auto_result
         # A later, non-overlapping manual force syncs again.
         again = await cog._run_sync(force=True)
         assert tree.sync_calls == 2
@@ -928,11 +1000,17 @@ class Forbidden(Exception):
 class FakeUser:
     def __init__(self, fail=False):
         self.sent = []
+        # (content, embed_description) pairs, so embed-only
+        # delivery (content=None) cannot hide behind `sent`.
+        self.raw = []
         self.fail = fail
 
     async def send(self, text=None, embed=None):
         if self.fail:
             raise Forbidden("Cannot send messages to this user")
+        self.raw.append(
+            (text, embed.description if embed is not None
+             else None))
         self.sent.append(
             embed.description if embed is not None else text)
 
@@ -942,8 +1020,12 @@ class FakeCtx:
         self.author = author or FakeUser()
         self.interaction = interaction
         self.sent = []
+        self.raw = []
 
     async def send(self, text=None, ephemeral=False, embed=None):
+        self.raw.append(
+            (text, embed.description if embed is not None
+             else None, ephemeral))
         self.sent.append((
             embed.description if embed is not None else text,
             ephemeral))
@@ -1087,10 +1169,17 @@ def test_shell_reply_forbidden_fallback():
             assert len(ctx.sent) == 1
             assert "couldn't DM you" in ctx.sent[0][0]
             assert "SECRET" not in ctx.sent[0][0]
-            # Interaction ctx: ephemeral, truncated to 1900.
+            # Interaction ctx: ephemeral pages, paginated in
+            # full — nothing truncated away.
             ctx2 = FakeCtx(interaction=object())
             await cog._reply(ctx2, "x" * 5000)
-            assert ctx2.sent == [("x" * 1900, True)]
+            assert len(ctx2.sent) > 1
+            assert all(len(page) <= 1900
+                       for page, _eph in ctx2.sent)
+            assert sum(page.count("x")
+                       for page, _eph in ctx2.sent) == 5000
+            assert all(eph is True for _page, eph in ctx2.sent)
+            assert "(page 1/" in ctx2.sent[0][0]
 
         run(scenario())
     finally:
@@ -1204,12 +1293,16 @@ def test_shell_failure_records_last_error_and_status():
         assert record["known"] == ["1:a"]
         assert "missing expected" in record["last_error"]
         # Status is complete: filters, notify, proposed/
-        # preserved, outside-filter published, last error.
+        # preserved, outside-filter state, last error. No
+        # remote fetch surface here, so the enabled
+        # outside-filter command is not verified — never
+        # claimed published (WC-2).
         status = "\n".join(await cog._status_pages())
         for needle in ("include=['foo']", "notify_owner: true",
                        "Proposed (awaiting enable_new):",
                        "Preserved disabled",
-                       "Published outside filter: 1: outside",
+                       "Enabled outside filter, publication not "
+                       "verified: 1: outside",
                        "Last error:", "missing expected"):
             assert needle in status, needle
         # A later success clears the last error.
@@ -1232,7 +1325,8 @@ def test_status_long_last_error_keeps_policy_fields():
     assert all(len(page) <= 1900 for page in pages)
     status = "\n".join(pages)
     for needle in ("enable_new: true", "Filters:",
-                   "Published outside filter: 1: outsidecmd",
+                   "Published outside filter (verified in fetched "
+                   "set): 1: outsidecmd",
                    "Proposed (awaiting enable_new):"):
         assert needle in status, needle
 
@@ -1523,7 +1617,7 @@ def test_remote_only_global_removal_guard():
             baseline_established=True))
         raise AssertionError("should refuse unknown remote set")
     except RuntimeError as exc:
-        assert "could not fetch" in str(exc)
+        assert "Could not fetch" in str(exc)
     assert tree2.sync_calls == 0
     # ...unless the owner opted into global removal.
     out2 = run(sc.execute_sync(
@@ -1765,9 +1859,10 @@ def test_status_completeness_remote_and_counts():
     assert all(len(page) <= 1900 for page in pages)
     # Warnings/recovery first: removal warnings are on page 1
     # even with a verbose last error/result.
-    for needle in ("Discord-only commands: 1: stray",
-                   "sync refuses",
-                   "Published outside filter: 1: outsidecmd"):
+    for needle in ("Discord-only commands: 1 published",
+                   "stray", "sync refuses",
+                   "Published outside filter: 1 already",
+                   "outsidecmd"):
         assert needle in pages[0], needle
     # Details paginate in full instead of truncating away.
     status = "\n".join(pages)
@@ -1792,14 +1887,15 @@ def test_status_completeness_remote_and_counts():
 
 def test_human_readable_summary_and_prefix():
     """Summary first, stamps collapsed, real prefix, no [p]."""
-    stamp = ("1.5.1+unknown|autosync,batch,core|"
+    stamp = ("1.5.5+unknown|autosync,batch,core|"
              "def:c3911480cd57|pol:en1re0")
     result = sc.format_sync_result(
         stamp=stamp, enabled=19, synced=19, newly_enabled=1,
         cogs=["autosync", "batch"], preserved=["autosync"],
         proposed=["newcmd"], prefix="!!")
     assert result.startswith("✅ **Slash commands synced**")
-    assert "19 command(s) synced" in result
+    assert "19 published globally" in result
+    assert "19 enabled in selected packages" in result
     assert "||Stamp:" in result and "[p]" not in result
     assert "`!!autosync set enable_new true`" in result
     pages = sc.format_sync_status_pages(
@@ -1807,6 +1903,8 @@ def test_human_readable_summary_and_prefix():
         last_result=result, enable_new=True,
         selected_packages=["autosync", "batch"], enabled_count=19,
         preserved=["autosync"], remote_status="checked",
+        missing_published=[], enabled_missing_tree=[],
+        tree_not_enabled=[], published_disabled=[],
         prefix="!!")
     assert "✅ **Up to date**" in pages[0]
     assert "No warnings" in pages[0]
@@ -1815,7 +1913,7 @@ def test_human_readable_summary_and_prefix():
     assert any(stamp in page for page in pages[1:])
     assert all("[p]" not in page for page in pages)
     assert sc.short_stamp(stamp) == \
-        "1.5.1+unknown · 3 packages · def c3911480 · en1re0"
+        "1.5.5+unknown · 3 packages · def c3911480 · en1re0"
 
 
 # --- A5: cancellation at every await --------------------------------
@@ -2308,16 +2406,16 @@ def test_status_warnings_first_paginate_unknown():
                    "unknown input(s): enabled commands",
                    "first-run removal preview: 2 command(s)",
                    "demo", "Inspect (type 2)",
-                   "Discord-only commands: 1: stray",
-                   "Published outside filter: unknown"):
+                   "Discord-only commands: 1 published",
+                   "Outside filter: unknown"):
         assert needle in first, needle
     joined = "\n".join(pages)
     for package in packages:  # paginated, not truncated away
         assert package in joined, package
     for needle in ("Proposed (awaiting enable_new): unknown",
                    "Will enable on next sync: unknown",
-                   "Preserved disabled (you disabled these): "
-                   "unknown",
+                   "Preserved disabled — not re-enabled "
+                   "(you disabled these): unknown",
                    "enabled commands: unknown"):
         assert needle in joined, needle
     assert "Proposed (awaiting enable_new): none" not in joined
@@ -2528,6 +2626,1205 @@ def test_host_logs_phase_class_only():
     assert secret not in str(record)
     assert secret not in sc.format_error_record(record)
 
+
+# --- 1.5.2/1.5.3 review fixes ----------------------------------------------
+
+def test_status_not_checked_is_not_clean():
+    """Unchecked Discord published set must read not checked,
+    never Up to date / No warnings / no Discord-only."""
+    stamp = "1.5.5+unknown|autosync|def:abc|pol:en0re0"
+    for kwargs in ({"remote_status": "not checked"}, {}):
+        pages = sc.format_sync_status_pages(
+            current_stamp=stamp, last_stamp=stamp, last_at=123,
+            last_result="done", selected_packages=["autosync"],
+            enabled_count=1, **kwargs)
+        assert "Discord-only commands: not checked" in pages[0]
+        assert "Needs attention" in pages[0]
+        assert "Up to date" not in pages[0]
+        assert "No warnings" not in pages[0]
+        assert "no Discord-only or outside-filter" \
+            not in pages[0]
+        assert "Discord-only commands: not checked" \
+            in "\n".join(pages)
+    # Checked-and-empty is the only clean Discord-only state,
+    # and only with publication drift verified empty (WC-1).
+    pages = sc.format_sync_status_pages(
+        current_stamp=stamp, last_stamp=stamp, last_at=123,
+        last_result="done", selected_packages=["autosync"],
+        enabled_count=1, remote_status="checked",
+        missing_published=[], enabled_missing_tree=[],
+        tree_not_enabled=[], published_disabled=[])
+    assert "✅ **Up to date**" in pages[0]
+    assert "No warnings" in pages[0]
+    # Unreadable plan inputs (None) are not clean either.
+    pages = sc.format_sync_status_pages(
+        current_stamp=stamp, last_stamp=stamp, last_at=123,
+        last_result="done", remote_status="checked",
+        preserved=None, proposed=None, to_enable=None)
+    assert "Next-sync plan: unknown" in pages[0]
+    assert "No warnings" not in pages[0]
+    assert "Up to date" not in pages[0]
+
+    # Shell: tree without get_commands, and tree without a
+    # fetch surface (remote None), both stay not checked.
+    AutoSync = _load_autosync_cog()
+
+    async def scenario():
+        for mutate in ("no_get_commands", "no_fetch"):
+            tree = FakeTree(enabled=[Cmd("a")],
+                            remote=[Cmd("a")]
+                            if mutate == "no_get_commands"
+                            else None)
+            if mutate == "no_get_commands":
+                tree.get_commands = None
+            bot = FakeBot(tree, {"slash": {"a": 1}})
+            bot.cogs = {"Foo": Cog(hybrid=["a"],
+                                   module="foo.foo")}
+            cog = AutoSync(bot)
+            cog.config.store["sync_record"] = {
+                "stamp": "old", "at": 1, "result": "prev",
+                "known": ["1:a"], "proposed": []}
+            pages = await cog._status_pages()
+            assert "Discord-only commands: not checked" \
+                in pages[0], mutate
+            assert "No warnings" not in pages[0], mutate
+
+    run(scenario())
+
+
+def test_display_prefix_and_plain_summary():
+    """Red prefix order is not a primary guarantee (server
+    prefixes stored sorted reverse; mentions appended when
+    mentionable): display choice is shortest textual."""
+    assert sc.display_prefix(
+        ["??", "!", "<@123> ", "<@!123> "]) == "!"
+    assert sc.display_prefix(["!!", "!"]) == "!"
+    # Equal length: list order kept; either is valid.
+    assert sc.display_prefix(["?", "!"]) == "?"
+    assert sc.display_prefix(["<@123> "]) == "<@123> "
+    assert sc.display_prefix(["<@123>"]) == "<@123> "
+    assert sc.display_prefix([]) == "!"
+    assert sc.display_prefix(None) == "!"
+    summary = sc.plain_summary(
+        "✅ **Slash commands synced**\n"
+        "19 published globally · 19 enabled in selected packages\n\n**Notes**\n"
+        "🔒 Preserved disabled — not re-enabled: offcmd")
+    assert "\n" not in summary and "**" not in summary
+    assert summary.startswith("✅ Slash commands synced — 19")
+    assert len(sc.plain_summary("x" * 5000)) <= 240
+    assert sc.plain_summary("") == \
+        "AutoSync update (details in embed)."
+
+
+def test_shell_embed_content_fallback_and_clean_prefix():
+    """Delivery is never embed-only (DMs and replies carry a
+    plain one-line content summary); instruction prefixes use
+    clean_prefix, never raw ctx.prefix, and startup/slash
+    resolution does not assume prefixes[0] is primary."""
+    AutoSync = _load_autosync_cog()
+    bot = FakeBot(FakeTree())
+    bot.owner_ids = [1]
+    bot.users = {1: FakeUser()}
+    cog = AutoSync(bot)
+    result = ("✅ **Slash commands synced**\n"
+              "3 published globally · 3 enabled in selected packages\n\n"
+              "**Notes**\n🔒 Preserved disabled — not "
+              "re-enabled (you disabled these): offcmd")
+
+    async def scenario():
+        await cog._dm_owner(result)
+        content, embed_desc = bot.users[1].raw[-1]
+        assert content and "\n" not in content
+        assert "Slash commands synced" in content
+        assert "3 published globally" in content
+        assert embed_desc == result
+        # Interaction reply: ephemeral, content + embed.
+        ctx = FakeCtx(interaction=object())
+        await cog._reply(ctx, result, embed=True)
+        content, embed_desc, ephemeral = ctx.raw[-1]
+        assert content and "Slash commands synced" in content
+        assert embed_desc == result and ephemeral is True
+        # Prefix-invocation DM reply: content + embed too.
+        ctx_dm = FakeCtx()
+        await cog._reply(ctx_dm, result, embed=True)
+        content, embed_desc = ctx_dm.author.raw[-1]
+        assert content and embed_desc == result
+        # Mention invocation: clean_prefix, never raw <@id>.
+        ctx_mention = FakeCtx()
+        ctx_mention.prefix = "<@999> "
+        ctx_mention.clean_prefix = "@SecUnit "
+        await _callback(AutoSync, "set")(
+            cog, ctx_mention, "enable_new", "true")
+        assert "`@SecUnit autosync now`" in \
+            ctx_mention.author.sent[-1]
+        assert "<@999>" not in ctx_mention.author.sent[-1]
+        # Slash ctx (no clean prefix): shortest textual valid
+        # prefix, not prefixes[0] ("??" sorts first in Red's
+        # stored order but is not primary).
+        async def valid_prefixes():
+            return ["??", "!", "<@999> ", "<@!999> "]
+
+        bot.get_valid_prefixes = valid_prefixes
+        ctx_slash = FakeCtx(interaction=object())
+        ctx_slash.prefix = None
+        ctx_slash.clean_prefix = ""
+        await _callback(AutoSync, "set")(
+            cog, ctx_slash, "enable_new", "false")
+        assert "`!autosync now`" in ctx_slash.sent[-1][0]
+        assert await cog._resolve_prefix() == "!"
+        assert await cog._resolve_prefix(ctx_mention) == \
+            "@SecUnit "
+
+    run(scenario())
+    source = (Path(__file__).resolve().parents[1] / "autosync"
+              / "autosync.py").read_text()
+    assert "getattr(ctx, 'prefix'" not in source
+    assert 'getattr(ctx, "prefix"' not in source
+    assert "= prefixes[0]" not in source
+    assert "clean_prefix" in source
+
+
+
+# --- 1.5.3: pagination preserves everything (W1/J3/J4/J5/J7/J8) ---
+
+def _names65(tag):
+    # 65 distinct 32-char command names (Discord's max length),
+    # the exact W1 stress shape.
+    names = [f"{tag}_{i:02d}_" + "x" * (32 - len(tag) - 4)
+             for i in range(65)]
+    assert all(len(n) == 32 for n in names)
+    return names
+
+
+def _assert_pages_complete(pages, names):
+    assert pages and all(len(page) <= 1900 for page in pages)
+    joined = "\n".join(pages)
+    for name in names:
+        assert name in joined, name
+    if len(pages) > 1:
+        for index, page in enumerate(pages):
+            assert page.endswith(
+                f"(page {index + 1}/{len(pages)})"), page[-40:]
+    for page in pages:
+        assert page.count("||") % 2 == 0
+        assert page.count("`") % 2 == 0
+        assert page.count("**") % 2 == 0
+    return joined
+
+
+def test_removal_preview_pagination_65_names():
+    names = _names65("gone")
+    message = sc._removal_preview_message(
+        [(1, n) for n in names], prefix="?")
+    # Decision/count/no-write/next step/why all precede names.
+    assert message.index("nothing was written") \
+        < message.index("65 command(s)") \
+        < message.index("Next step:") \
+        < message.index("cannot be told apart") \
+        < message.index("Exact remote-minus-outgoing") \
+        < message.index(names[0])
+    assert "`?autosync set allow_global_removal true`" in message
+    assert "`?autosync status`" in message
+    pages = sc.paginate_message(message)
+    assert len(pages) > 1
+    joined = _assert_pages_complete(pages, names)
+    assert "allow_global_removal" in joined
+    # 0/1-name previews stay one unmarked page.
+    for removals in ([], [(1, "demo")]):
+        single = sc.paginate_message(
+            sc._removal_preview_message(removals, prefix="!"))
+        assert len(single) == 1 and "(page" not in single[0]
+    # Unknown remote set: count unknown, no-write, next step.
+    unknown = sc._removal_preview_message(
+        None, "RuntimeError", prefix="!")
+    assert "Removal count: unknown" in unknown
+    assert "nothing was written" in unknown
+    assert unknown.index("Next step:") \
+        < unknown.index("cannot be told apart")
+
+
+def test_result_structured_history_65_names():
+    removed = _names65("gone")
+    outside = _names65("out")
+    proposed = _names65("new")
+    preserved = _names65("off")
+    details = sc.make_result_details(
+        stamp="1.5.3+abc|autosync|def:0123456789|pol:en0re0",
+        enabled=1, synced=66, cogs=["x"],
+        first_run_removed=removed, outside_published=outside,
+        proposed=proposed, preserved=preserved,
+        first_run=True)
+    result = sc.format_result_details(details, prefix="?")
+    # Scoped headline + next step before every name list.
+    assert "66 published globally" in result
+    assert "1 enabled in selected packages" in result
+    assert result.index("Next step:") < result.index(removed[0])
+    assert "`?autosync set enable_new true`" in result
+    assert "Preserved disabled — not re-enabled" in result
+    assert "cannot be told apart" in result  # first-run why
+    all_names = removed + outside + proposed + preserved
+    _assert_pages_complete(sc.paginate_message(result),
+                           all_names)
+    # Bounded stored display: counts only, no names; the
+    # structured details beside it reconstruct everything.
+    bounded = sc.bounded_result_summary(details)
+    assert len(bounded) <= 600
+    assert not any(n in bounded for n in all_names)
+    assert "65 first-run removed" in bounded
+    assert "65 preserved disabled — not re-enabled" in bounded
+    status_pages = sc.format_sync_status_pages(
+        current_stamp=details["stamp"],
+        last_stamp=details["stamp"], last_at=123,
+        last_result=bounded, last_result_details=details,
+        selected_packages=["x"], enabled_count=1,
+        remote_status="checked", prefix="?")
+    joined = _assert_pages_complete(status_pages, all_names)
+    assert "structured history, full" in joined
+    # format_sync_result is the same full text, uncapped.
+    assert sc.format_sync_result(
+        stamp=details["stamp"], enabled=1, synced=66,
+        cogs=["x"], first_run_removed=removed,
+        outside_published=outside, proposed=proposed,
+        preserved=preserved, first_run=True,
+        prefix="?") == result
+
+
+def test_execute_sync_structured_result_and_refusal_65():
+    names = _names65("gone")
+    saved = {}
+    tree = FakeTree(enabled=[Cmd("on")], synced=[Cmd("on")],
+                    remote=[Cmd("on")] + [Cmd(n) for n in names])
+    bot = FakeBot(tree, {"slash": {"on": 1}})
+
+    async def save(stamp, result, known, proposed,
+                   result_details=None):
+        saved.update(stamp=stamp, result=result,
+                     result_details=result_details)
+
+    out = run(sc.execute_sync(
+        bot=bot, cogs_by_package={"x": Cog(app=[Cmd("on")])},
+        stamp="s", save_record=save,
+        baseline_established=False, allow_global_removal=True))
+    _assert_pages_complete(sc.paginate_message(out), names)
+    assert saved["result_details"]["first_run_removed"] == names
+    assert not any(n in saved["result"] for n in names)
+    assert sc.format_result_details(
+        saved["result_details"]) == out
+
+    # Global refusal: full names in the delivered message and
+    # in the structured error record, decision first.
+    failures = []
+    tree2 = FakeTree(enabled=[Cmd("on")], synced=[Cmd("on")],
+                     remote=[Cmd("on")])
+    listing = {"slash": {"on": 1}}
+    listing["slash"].update({n: 1 for n in names})
+    bot2 = FakeBot(tree2, listing)
+
+    async def save_failure(message, record):
+        failures.append((message, record))
+
+    try:
+        run(sc.execute_sync(
+            bot=bot2,
+            cogs_by_package={"x": Cog(app=[Cmd("on")])},
+            stamp="s", save_record=save,
+            save_failure=save_failure,
+            known_keys=[(1, "on")],
+            baseline_established=True))
+        raise AssertionError("should refuse")
+    except RuntimeError as exc:
+        message = str(exc)
+    assert message.index("nothing published") \
+        < message.index("65 enabled command(s)") \
+        < message.index("Next step:") \
+        < message.index(names[0])
+    _assert_pages_complete(sc.paginate_message(message), names)
+    record = failures[0][1]
+    assert record["removal_risk"]["config"] == names
+    status = "\n".join(sc.format_sync_status_pages(
+        current_stamp="c", last_stamp="l", last_at=1,
+        last_result="prev", last_error_record=record,
+        remote_status="checked"))
+    for name in names:
+        assert name in status, name
+
+
+def test_senders_paginate_65_names_and_fallback_once():
+    AutoSync = _load_autosync_cog()
+    names = _names65("gone")
+    preview = sc._removal_preview_message(
+        [(1, n) for n in names], prefix="?")
+    result = sc.format_sync_result(
+        stamp="s", enabled=1, synced=66, cogs=["x"],
+        first_run_removed=names, preserved=_names65("off"),
+        proposed=_names65("new"),
+        outside_published=_names65("out"), prefix="?")
+    bot = FakeBot(FakeTree())
+    cog = AutoSync(bot)
+
+    class CountingFailUser(FakeUser):
+        def __init__(self, fail_after=None):
+            super().__init__()
+            self.attempts = 0
+            self.fail_after = fail_after
+
+        async def send(self, text=None, embed=None):
+            self.attempts += 1
+            if self.fail_after is not None and \
+                    self.attempts > self.fail_after:
+                raise Forbidden("Cannot send messages")
+            await super().send(text, embed=embed)
+
+    async def scenario():
+        # Owner DMs: closed-DM owner stops after one attempt,
+        # the other owner receives every page/name.
+        bot.owner_ids = [1, 2]
+        bot.users = {1: CountingFailUser(fail_after=0),
+                     2: FakeUser()}
+        await cog._dm_owner(preview)
+        assert bot.users[1].attempts == 1
+        dm_pages = [desc for _content, desc in bot.users[2].raw]
+        _assert_pages_complete(dm_pages, names)
+        contents = [c for c, _desc in bot.users[2].raw]
+        assert all("First-run removal preview" in c
+                   for c in contents)
+        assert "(page 1/" in contents[0]
+        # Owner DM failing on a later page: remaining pages to
+        # that owner are not attempted; next owner complete.
+        bot.users = {1: CountingFailUser(fail_after=1),
+                     2: FakeUser()}
+        await cog._dm_owner(result)
+        assert bot.users[1].attempts == 2
+        assert len(bot.users[1].raw) == 1
+        _assert_pages_complete(
+            [desc for _c, desc in bot.users[2].raw],
+            names + _names65("off"))
+        # Interaction reply: ephemeral pages, headline content
+        # with global page labels, embeds complete.
+        ctx = FakeCtx(interaction=object())
+        assert await cog._reply(ctx, result, embed=True)
+        _assert_pages_complete(
+            [desc for _c, desc, _e in ctx.raw],
+            names + _names65("new"))
+        assert all(eph is True for _c, _d, eph in ctx.raw)
+        assert all("Slash commands synced" in c
+                   for c, _d, _e in ctx.raw)
+        assert "(page 1/" in ctx.raw[0][0]
+        # Prefix DM reply: same completeness via DM.
+        ctx_dm = FakeCtx()
+        assert await cog._reply(ctx_dm, preview, embed=True)
+        _assert_pages_complete(
+            [desc for _c, desc in ctx_dm.author.raw], names)
+        # Closed DMs across many status pages: ONE public
+        # fallback total, one DM attempt, no leaked names.
+        pages = sc.format_sync_status_pages(
+            current_stamp="c", last_stamp="l", last_at=1,
+            last_result="x " * 2000, remote_status="checked",
+            first_run_removals=names,
+            baseline_established=False)
+        assert len(pages) > 2
+        closed = CountingFailUser(fail_after=0)
+        ctx_closed = FakeCtx(author=closed)
+        assert not await cog._reply_pages(ctx_closed, pages)
+        assert closed.attempts == 1
+        assert len(ctx_closed.sent) == 1
+        assert "couldn't DM you" in ctx_closed.sent[0][0]
+        assert not any(n in ctx_closed.sent[0][0]
+                       for n in names)
+        # DM dies mid-delivery: one fallback, no more attempts.
+        flaky = CountingFailUser(fail_after=1)
+        ctx_flaky = FakeCtx(author=flaky)
+        assert not await cog._reply(
+            ctx_flaky, preview, embed=True)
+        assert flaky.attempts == 2
+        assert len(ctx_flaky.sent) == 1
+        assert "full AutoSync reply" in ctx_flaky.sent[0][0]
+        # Interaction page failure propagates after the pages
+        # already delivered; nothing silently truncates.
+        class FlakyCtx(FakeCtx):
+            async def send(self, text=None, ephemeral=False,
+                           embed=None):
+                if self.sent:
+                    raise RuntimeError("interaction died")
+                await super().send(text, ephemeral=ephemeral,
+                                   embed=embed)
+
+        ctx_dead = FlakyCtx(interaction=object())
+        try:
+            await cog._reply(ctx_dead, result, embed=True)
+            raise AssertionError("should propagate")
+        except RuntimeError as exc:
+            assert "interaction died" in str(exc)
+        assert len(ctx_dead.sent) == 1
+
+    run(scenario())
+
+
+def test_status_rationale_short_stamp_and_markers():
+    # J5: first-run rationale in summary even with no removal
+    # set; outside-filter warning in the summary, not only
+    # details.
+    pages = sc.format_sync_status_pages(
+        current_stamp="c", last_stamp="", last_at=None,
+        last_result="", baseline_established=False,
+        remote_status="checked",
+        outside_published=["outsidecmd"], enabled_count=3,
+        selected_packages=["x"])
+    assert "cannot be told apart" in pages[0]
+    assert "Published outside filter: 1 already" in pages[0]
+    assert "outsidecmd" in pages[0]
+    assert "commands enabled (all packages)" in pages[0]
+    assert "1 selected package(s)" in pages[0]
+    assert "details on the next page" not in "\n".join(pages)
+    assert "technical details follow after the summary" \
+        in "\n".join(pages)
+    # J8: preview suffix is a label, singular package.
+    assert sc.short_stamp(
+        "1.5.3+abc|autosync|def:0123456789|pol:en1re0|preview"
+    ) == ("1.5.3+abc · 1 package · def 01234567 · en1re0 · "
+          "first-run preview")
+    # Global markers across summary+details, never restarting.
+    many = sc.format_sync_status_pages(
+        current_stamp="c", last_stamp="l", last_at=1,
+        last_result="word " * 2000,
+        selected_packages=[f"package_{i:02d}_" + "x" * 32
+                           for i in range(50)],
+        remote_status="checked")
+    assert len(many) > 2
+    for index, page in enumerate(many):
+        assert page.endswith(f"(page {index + 1}/{len(many)})")
+
+
+def test_shell_now_global_refusal_paginates_65_names():
+    """Manual `now` must deliver the full global-removal
+    refusal paginated, not a sanitized 300-char failure line."""
+    AutoSync = _load_autosync_cog()
+    names = _names65("gone")
+    tree = FakeTree(enabled=[Cmd("on")], synced=[Cmd("on")],
+                    remote=[Cmd("on")])
+    listing = {"slash": {"on": 1}}
+    listing["slash"].update({n: 1 for n in names})
+    bot = FakeBot(tree, listing)
+    bot.cogs = {"Foo": Cog(hybrid=["on"], module="foo.foo")}
+    cog = AutoSync(bot)
+    cog.config.store["sync_record"] = {
+        "stamp": "old", "at": 1, "result": "prev",
+        "known": ["1:on"], "proposed": []}
+
+    async def scenario():
+        ctx = FakeCtx(interaction=object())
+        ctx.prefix = None
+        ctx.clean_prefix = ""
+        await _callback(AutoSync, "now")(cog, ctx)
+        pages = [desc for _c, desc, _e in ctx.raw]
+        joined = _assert_pages_complete(pages, names)
+        assert "Global sync refused — nothing published" \
+            in joined
+        assert "Next step:" in joined
+        assert "allow_global_removal" in joined
+        # Structured risk set persisted in the error record.
+        record = cog.config.store["sync_record"]
+        assert record["last_error_record"]["removal_risk"][
+            "config"] == names
+        # Status reconstructs the refusal names in full.
+        status = "\n".join(await cog._status_pages())
+        for name in names:
+            assert name in status, name
+
+    run(scenario())
+
+# --- WC-1: publication drift vs unchanged stamp (1.5.4) --------------
+
+def test_publication_drift_sets():
+    """Three-way set comparison partitions every mismatch;
+    unknown inputs yield None fields, never empty sets."""
+    roots = [Cmd("example"), Cmd("off"),
+             Cmd("forced", extras={"red_force_enable": True})]
+    # Clean: enabled + force-enabled == tree == published.
+    drift = sc.publication_drift(
+        {(1, "example")}, [Cmd("example"), Cmd("forced")],
+        {(1, "example"), (1, "forced")}, roots)
+    assert drift == {"enabled_missing_tree": [],
+                     "tree_not_enabled": [],
+                     "missing_published": [],
+                     "published_disabled": []}, drift
+    roots = roots[:2]  # drop the force-enabled root below
+    # WC-1 core: enabled/in-tree, remote fetch succeeds empty.
+    drift = sc.publication_drift(
+        {(1, "example")}, [Cmd("example")], set(), roots)
+    assert drift["missing_published"] == [(1, "example")]
+    assert drift["enabled_missing_tree"] == []
+    # Enabled but missing from tree, still published: removal
+    # risk, not missing-from-Discord.
+    drift = sc.publication_drift(
+        {(1, "example"), (1, "ghost")}, [Cmd("example")],
+        {(1, "example"), (1, "ghost")}, roots)
+    assert drift["enabled_missing_tree"] == [(1, "ghost")]
+    assert drift["missing_published"] == []
+    assert drift["published_disabled"] == []
+    # In-tree but not enabled; loaded-but-disabled still
+    # published; Discord-only stays remote_only's category.
+    drift = sc.publication_drift(
+        {(1, "example")}, [Cmd("example"), Cmd("stray_tree")],
+        {(1, "example"), (1, "off"), (1, "discord_only")},
+        roots)
+    assert drift["tree_not_enabled"] == [(1, "stray_tree")]
+    assert drift["published_disabled"] == [(1, "off")]
+    assert drift["missing_published"] == [(1, "stray_tree")]
+    # Type is identity: a user command does not cover slash.
+    drift = sc.publication_drift(
+        {(1, "inspect")}, [Cmd("inspect")],
+        {(2, "inspect")}, [Cmd("inspect")])
+    assert drift["missing_published"] == [(1, "inspect")]
+    # Unknown inputs: fields needing them are None; fields
+    # computable without the remote set still compute.
+    drift = sc.publication_drift(
+        {(1, "ghost")}, [], None, roots)
+    assert drift["enabled_missing_tree"] == [(1, "ghost")]
+    assert drift["tree_not_enabled"] == []
+    assert drift["missing_published"] is None
+    assert drift["published_disabled"] is None
+    drift = sc.publication_drift(None, [Cmd("example")],
+                                 {(1, "example")}, roots)
+    assert all(value is None for value in drift.values())
+    drift = sc.publication_drift({(1, "example")}, None,
+                                 {(1, "example")}, roots)
+    assert all(value is None for value in drift.values())
+
+
+def test_status_drift_not_up_to_date():
+    """Formatter: same stamp + any drift (or unverified drift)
+    is Needs attention/build-unchanged, never Up to date; only
+    verified-empty drift is clean. Names paginate in full."""
+    stamp = "1.5.5+unknown|autosync|def:abc|pol:en0re0"
+    base = dict(current_stamp=stamp, last_stamp=stamp,
+                last_at=123, last_result="done",
+                selected_packages=["autosync"], enabled_count=1,
+                remote_status="checked", missing_published=[],
+                enabled_missing_tree=[], tree_not_enabled=[],
+                published_disabled=[])
+    pages = sc.format_sync_status_pages(**base)
+    assert "✅ **Up to date**" in pages[0]
+    assert "enabled, local-tree and Discord-published sets " \
+        "match" in pages[0]
+    cases = [
+        ({"missing_published": ["example"]},
+         "Missing from Discord: 1", "example"),
+        ({"enabled_missing_tree": ["ghost"]},
+         "Enabled but missing from local tree: 1", "ghost"),
+        ({"tree_not_enabled": ["stray"]},
+         "In local tree but not enabled: 1", "stray"),
+        ({"published_disabled": ["off"]},
+         "Published but disabled: 1", "off"),
+        ({"missing_published": None},
+         "Publication drift: not verified", "does not prove"),
+    ]
+    for override, needle, name in cases:
+        pages = sc.format_sync_status_pages(
+            **{**base, **override})
+        assert "Needs attention" in pages[0], override
+        assert "build unchanged" in pages[0], override
+        assert needle in pages[0], override
+        assert name in pages[0], override
+        assert "Up to date" not in pages[0], override
+        assert "No warnings" not in pages[0], override
+    # Missing + enabled-missing-tree: guidance resolves the
+    # tree problem before republishing, never blind `now`.
+    pages = sc.format_sync_status_pages(**{
+        **base, "missing_published": ["ghost"],
+        "enabled_missing_tree": ["ghost"]})
+    assert "resolve that first" in pages[0]
+    assert "Load their cog(s)" in pages[0]
+    # First run: published-disabled guidance must not promise
+    # `now` removes them — the first sync preview-refuses.
+    pages = sc.format_sync_status_pages(**{
+        **base, "published_disabled": ["off"],
+        "baseline_established": False,
+        "first_run_removals": ["off"]})
+    assert "first sync previews this removal set" in pages[0]
+    assert "removes them without re-enabling" not in pages[0]
+    # Details distinguish verified-empty from unknown.
+    joined = "\n".join(sc.format_sync_status_pages(**base))
+    assert "Missing from Discord (enabled/in-tree, not " \
+        "published): 0 (none; verified)" in joined
+    joined = "\n".join(sc.format_sync_status_pages(
+        **{**base, "missing_published": None}))
+    assert "not published): unknown (not verified; not none)" \
+        in joined
+    # 65 missing names paginate in full, none truncated away.
+    names = _names65("missing")
+    pages = sc.format_sync_status_pages(
+        **{**base, "missing_published": names})
+    assert all(len(page) <= 1900 for page in pages)
+    joined = "\n".join(pages)
+    for name in names:
+        assert name in joined, name
+
+
+def test_shell_status_publication_drift_wc1():
+    """WC-1 at cog level: unchanged stamp + empty remote fetch
+    warns (review repro); fully matching sets stay Up to date;
+    enabled-but-tree-missing and published-disabled warn;
+    unreadable tree is unknown, not a crash or clean. Status
+    never syncs to repair drift."""
+    AutoSync = _load_autosync_cog()
+
+    async def scenario():
+        async def status_for(*, listing, tree_cmds, remote,
+                             roots, known):
+            tree = FakeTree(enabled=tree_cmds, remote=remote)
+            bot = FakeBot(tree, listing)
+            bot.cogs = {"Foo": Cog(hybrid=roots,
+                                   module="foo.foo")}
+            cog = AutoSync(bot)
+            selected, _outside, _filters = \
+                await cog._filter_snapshot()
+            stamp = await cog._stamp_for(selected, False, False)
+            cog.config.store["sync_record"] = {
+                "stamp": stamp, "at": 123, "result": "done",
+                "known": known, "proposed": []}
+            pages = await cog._status_pages()
+            assert tree.sync_calls == 0  # read-only
+            return pages
+
+        # Review repro: 1 enabled, stamp unchanged, remote [].
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")], remote=[],
+            roots=["example"], known=["1:example"])
+        assert "Needs attention" in pages[0]
+        assert "build unchanged" in pages[0]
+        assert "Missing from Discord: 1" in pages[0]
+        assert "example" in pages[0]
+        assert "`!autosync now`" in pages[0]
+        assert "Up to date" not in pages[0]
+        assert "No warnings" not in pages[0]
+
+        # Clean fully matching: the only Up to date.
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example")],
+            roots=["example"], known=["1:example"])
+        assert "✅ **Up to date**" in pages[0]
+        assert "No warnings" in pages[0]
+
+        # Enabled-but-tree-missing, still published.
+        pages = await status_for(
+            listing={"slash": {"example": 1, "ghost": 2}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example"), Cmd("ghost")],
+            roots=["example"], known=["1:example", "1:ghost"])
+        assert "Enabled but missing from local tree: 1" \
+            in pages[0]
+        assert "ghost" in pages[0]
+        assert "Missing from Discord" not in pages[0]
+        assert "Up to date" not in pages[0]
+
+        # Enabled-but-tree-missing AND missing from Discord.
+        pages = await status_for(
+            listing={"slash": {"example": 1, "ghost": 2}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example")],
+            roots=["example"], known=["1:example", "1:ghost"])
+        assert "Missing from Discord: 1" in pages[0]
+        assert "Enabled but missing from local tree: 1" \
+            in pages[0]
+        assert "Up to date" not in pages[0]
+
+        # Loaded-but-disabled still published.
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example"), Cmd("off")],
+            roots=["example", "off"],
+            known=["1:example", "1:off"])
+        assert "Published but disabled: 1" in pages[0]
+        assert "off" in pages[0]
+        assert "Discord-only commands: 1" not in pages[0]
+        assert "Up to date" not in pages[0]
+
+        # Unreadable local tree: unknown, no crash, not clean.
+        class BrokenTree(FakeTree):
+            def get_commands(self):
+                raise RuntimeError("tree exploded")
+
+        tree = BrokenTree(enabled=[Cmd("example")],
+                          remote=[Cmd("example")])
+        bot = FakeBot(tree, {"slash": {"example": 1}})
+        bot.cogs = {"Foo": Cog(hybrid=["example"],
+                               module="foo.foo")}
+        cog = AutoSync(bot)
+        selected, _outside, _filters = \
+            await cog._filter_snapshot()
+        stamp = await cog._stamp_for(selected, False, False)
+        cog.config.store["sync_record"] = {
+            "stamp": stamp, "at": 123, "result": "done",
+            "known": ["1:example"], "proposed": []}
+        pages = await cog._status_pages()
+        assert "unknown input(s): local command tree" in pages[0]
+        assert "Discord-only commands: unknown" in pages[0]
+        assert "Up to date" not in pages[0]
+        assert "No warnings" not in pages[0]
+        assert tree.sync_calls == 0
+
+    run(scenario())
+
+
+
+# --- WC-2: status guidance vs verified publication / plan (1.5.5) ----
+
+def test_outside_filter_status_partition():
+    """Enabled/intended outside-filter roots partition by the
+    fetched remote set: published / missing / unknown are
+    disjoint; force-enabled counts as intended, dormant and
+    also-selected keys do not; unreadable enabled is None."""
+    selected = [Cmd("a"), Cmd("dup")]
+    outside = [Cmd("pub"), Cmd("miss"), Cmd("dormant"),
+               Cmd("dup"),
+               Cmd("forced",
+                   extras={"red_force_enable": True}),
+               Cmd("Inspect", type=USER)]
+    enabled = {(1, "a"), (1, "pub"), (1, "miss"),
+               (1, "dup"), (2, "Inspect")}
+    remote = {(1, "a"), (1, "pub"), (1, "forced"),
+              (2, "Inspect")}
+    status = sc.outside_filter_status(
+        enabled, selected, outside, remote)
+    assert status["published"] == \
+        ["forced", "pub", "Inspect (type 2)"], status
+    assert status["missing"] == ["miss"], status
+    assert status["unknown"] == [], status
+    assert status["enabled"] == \
+        ["forced", "miss", "pub", "Inspect (type 2)"], status
+    assert not (set(status["published"])
+                & set(status["missing"]))
+    # No fetched set: intended, but publication not verified
+    # either way — never published, never missing.
+    status = sc.outside_filter_status(
+        enabled, selected, outside, None)
+    assert status["published"] == []
+    assert status["missing"] == []
+    assert status["unknown"] == status["enabled"]
+    # Unreadable enabled list: every field unknown.
+    status = sc.outside_filter_status(
+        None, selected, outside, remote)
+    assert all(value is None for value in status.values())
+
+
+def test_status_guidance_from_plan_wc2():
+    """Published-but-disabled guidance follows the typed
+    next-sync plan: re-enable on/off, proposed-new on/off,
+    not-planned, typed identity, first-run preview override,
+    and a blocking removal guard."""
+    stamp = "1.5.5+unknown|autosync|def:abc|pol:en0re0"
+    base = dict(current_stamp=stamp, last_stamp=stamp,
+                last_at=123, last_result="done",
+                selected_packages=["autosync"],
+                enabled_count=1, remote_status="checked",
+                missing_published=[],
+                enabled_missing_tree=[],
+                tree_not_enabled=[],
+                published_disabled=[])
+
+    def page0(**override):
+        return sc.format_sync_status_pages(
+            **{**base, **override})[0]
+
+    # Review repro 1: allow_reenable on, known disabled root
+    # still published — plan says Will enable, so guidance
+    # must not say sync removes it without re-enabling.
+    first = page0(published_disabled=["off"],
+                  to_enable=["off"], allow_reenable=True)
+    assert "Will enable on next sync: off" in first
+    assert "will enable and keep/republish them" in first
+    assert "does not remove them" in first
+    assert "removes them without re-enabling" not in first
+    # Mixed plan: each subset gets its own instruction.
+    first = page0(published_disabled=["off", "keepoff"],
+                  to_enable=["off"],
+                  preserved=["keepoff"],
+                  allow_reenable=True)
+    assert "will enable and keep/republish them" in first
+    assert "removes them without re-enabling them " \
+        "(preserved disabled" in first
+    # Re-enable off: preserved, removal without re-enabling.
+    first = page0(published_disabled=["off"],
+                  preserved=["off"], allow_reenable=False)
+    assert "Preserved disabled — not re-enabled" in first
+    assert "removes them without re-enabling them " \
+        "(preserved disabled" in first
+    assert "will enable and keep/republish" not in first
+    # Proposed-new, enable_new off: removed, not enabled.
+    first = page0(published_disabled=["new"],
+                  proposed=["new"], enable_new=False)
+    assert "removes them without enabling them " \
+        "(proposed, awaiting the enable_new opt-in)" in first
+    # Proposed-new, enable_new on: plan enables it.
+    first = page0(published_disabled=["new"],
+                  to_enable=["new"], enable_new=True)
+    assert "will enable and keep/republish them" in first
+    assert "removes them without" not in first
+    # Not planned (outside filter): removal, with the way to
+    # keep it named.
+    first = page0(published_disabled=["outsideoff"])
+    assert "not in AutoSync's enable plan" in first
+    assert "removes them without enabling them" in first
+    assert "include their package" in first
+    # Typed identity: chat-input demo in will-enable must not
+    # cover the published user demo (type 2), which is
+    # preserved.
+    first = page0(published_disabled=["demo (type 2)"],
+                  to_enable=["demo"],
+                  preserved=["demo (type 2)"])
+    assert "will enable and keep/republish" not in first
+    assert "removes them without re-enabling them " \
+        "(preserved disabled" in first
+    assert "demo (type 2)" in first
+    # First run overrides both opt-ins: preview + refusal,
+    # neither removal nor re-enable promised yet.
+    first = page0(published_disabled=["off"],
+                  proposed=["off"], enable_new=True,
+                  allow_reenable=True,
+                  baseline_established=False,
+                  first_run_removals=["off"])
+    assert "previews this removal set and refuses" in first
+    assert "neither removes nor re-enables them yet" in first
+    assert "will enable and keep/republish" not in first
+    # First run confirmed: removal happens, nothing enabled.
+    first = page0(published_disabled=["off"],
+                  proposed=["off"], enable_new=True,
+                  allow_reenable=True,
+                  baseline_established=False,
+                  first_run_removals=["off"],
+                  allow_global_removal=True)
+    assert "first sync will remove them and enable " \
+        "nothing new" in first
+    # First run, remote set unverified: refusal, no promise.
+    first = page0(published_disabled=["off"],
+                  proposed=["off"],
+                  baseline_established=False,
+                  remote_status="unknown: fetch failed "
+                                "(RuntimeError)",
+                  missing_published=None)
+    assert "exact removal set is not verified" in first
+    assert "will enable" not in first.split(
+        "Published but disabled")[1].split("**Settings**")[0]
+    # Blocking removal guard is stated, not papered over by
+    # the will-enable instruction.
+    first = page0(published_disabled=["off"],
+                  to_enable=["off"], allow_reenable=True,
+                  remote_only=["stray"])
+    assert "will enable and keep/republish them" in first
+    assert "removal guard currently blocks sync" in first
+    assert "refuses (rolling back" in first
+    # allow_global_removal on: enabled-missing-tree guidance
+    # says the sync proceeds, not that it refuses.
+    first = page0(enabled_missing_tree=["ghost"],
+                  allow_global_removal=True)
+    assert "allow_global_removal is on: the next sync " \
+        "will proceed" in first
+    assert "sync refuses unless" not in first
+
+
+def test_status_outside_filter_partitions_wc2():
+    """Outside-filter status: verified published, verified
+    missing and not verified are distinct statements; no
+    command is missing and published at once; matching
+    inventories still read Up to date."""
+    stamp = "1.5.5+unknown|autosync|def:abc|pol:en0re0"
+    base = dict(current_stamp=stamp, last_stamp=stamp,
+                last_at=123, last_result="done",
+                selected_packages=["autosync"],
+                enabled_count=2, remote_status="checked",
+                missing_published=[],
+                enabled_missing_tree=[],
+                tree_not_enabled=[],
+                published_disabled=[])
+    # Review repro 2: enabled outside-filter root absent
+    # from the fetched set — missing, never published.
+    pages = sc.format_sync_status_pages(**{
+        **base, "missing_published": ["outside"],
+        "outside_enabled_missing": ["outside"]})
+    first = pages[0]
+    assert "Missing from Discord: 1" in first
+    assert "Enabled outside filter but missing from " \
+        "Discord: 1" in first
+    assert "verified absent" in first
+    assert "not published globally" in first
+    assert "already enabled and verified published" \
+        not in first
+    assert "republishes the local tree, which includes " \
+        "them" in first
+    assert "Up to date" not in first
+    joined = "\n".join(pages)
+    assert "Published outside filter (verified in " \
+        "fetched set): 0 (none)" in joined
+    assert "Enabled outside filter but missing from " \
+        "Discord (verified absent): 1: outside" in joined
+    # Missing from Discord AND from the tree: no republish
+    # promise; the guard refusal is the guidance.
+    pages = sc.format_sync_status_pages(**{
+        **base, "missing_published": ["outside"],
+        "enabled_missing_tree": ["outside"],
+        "outside_enabled_missing": ["outside"]})
+    first = pages[0]
+    assert "no sync can publish them until their " \
+        "cog/tree entry is back" in first
+    assert "which includes them" not in first
+    # Verified present: published, not missing.
+    pages = sc.format_sync_status_pages(**{
+        **base, "outside_published": ["outside"]})
+    first = pages[0]
+    assert "Published outside filter: 1 already enabled " \
+        "and verified published globally" in first
+    assert "Missing from Discord" not in first
+    assert "Enabled outside filter but missing" not in first
+    # Not verified: neither published nor missing claimed.
+    pages = sc.format_sync_status_pages(**{
+        **base,
+        "remote_status": "unknown: fetch failed "
+                         "(RuntimeError)",
+        "missing_published": None,
+        "published_disabled": None,
+        "outside_enabled_unknown": ["outside"]})
+    first = pages[0]
+    assert "Enabled outside filter, publication not " \
+        "verified: 1" in first
+    assert "not claimed published or missing" in first
+    assert "already enabled and verified published" \
+        not in first
+    assert "Up to date" not in first
+    # Matching inventories: the only clean state, with all
+    # three outside partitions verified empty in details.
+    pages = sc.format_sync_status_pages(**base)
+    assert "✅ **Up to date**" in pages[0]
+    joined = "\n".join(pages)
+    assert "Published outside filter (verified in " \
+        "fetched set): 0 (none)" in joined
+    assert "Enabled outside filter but missing from " \
+        "Discord (verified absent): 0 (none)" in joined
+    assert "Enabled outside filter, publication not " \
+        "verified: 0 (none)" in joined
+    # Long guidance warnings paginate in full, never truncate.
+    names = _names65("guidance")
+    pages = sc.format_sync_status_pages(**{
+        **base, "published_disabled": names,
+        "to_enable": names, "allow_reenable": True,
+        "missing_published": names,
+        "outside_enabled_missing": names})
+    assert all(len(page) <= 1900 for page in pages)
+    joined = "\n".join(pages)
+    for name in names:
+        assert name in joined, name
+
+
+def test_shell_status_wc2_repro_cases():
+    """WC-2 at cog level: both review repros plus proposed
+    on/off, outside present/absent/unknown, first-run,
+    typed plan, journal force-enable and clean matching
+    inventories. Status never syncs."""
+    AutoSync = _load_autosync_cog()
+
+    async def scenario():
+        async def status_for(*, listing, tree_cmds, remote,
+                             foo_roots, bar_roots=(),
+                             known=(), proposed=(),
+                             enable_new=False,
+                             allow_reenable=False,
+                             allow_global_removal=False,
+                             baseline=True, journal=None,
+                             fetch_fail=False, foo_app=()):
+            tree = FakeTree(enabled=tree_cmds, remote=remote,
+                            fetch_fail=fetch_fail)
+            bot = FakeBot(tree, listing)
+            bot.cogs = {
+                "Foo": Cog(app=foo_app, hybrid=foo_roots,
+                           module="foo.foo"),
+                "Bar": Cog(hybrid=bar_roots,
+                           module="bar.bar"),
+            }
+            cog = AutoSync(bot)
+            cog.config.store["include_packages"] = ["foo"]
+            cog.config.store["enable_new"] = enable_new
+            cog.config.store["allow_reenable"] = \
+                allow_reenable
+            cog.config.store["allow_global_removal"] = \
+                allow_global_removal
+            selected, _outside, _filters = \
+                await cog._filter_snapshot()
+            stamp = await cog._stamp_for(
+                selected, enable_new, allow_reenable)
+            if baseline:
+                record = {"stamp": stamp, "at": 123,
+                          "result": "done",
+                          "known": list(known),
+                          "proposed": list(proposed)}
+                if journal is not None:
+                    record["journal"] = dict(
+                        journal, stamp=stamp)
+                cog.config.store["sync_record"] = record
+            pages = await cog._status_pages()
+            assert tree.sync_calls == 0  # read-only
+            return pages
+
+        known_both = ["1:example", "1:off"]
+        # Repro 1, allow_reenable on: Will enable + guidance
+        # agrees (enable/keep, not remove).
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example"), Cmd("off")],
+            foo_roots=["example", "off"], known=known_both,
+            allow_reenable=True)
+        assert "Will enable on next sync: off" in pages[0]
+        assert "will enable and keep/republish them" \
+            in pages[0]
+        assert "removes them without re-enabling" \
+            not in pages[0]
+        assert "Up to date" not in pages[0]
+        # Re-enable off: preserved + removal guidance.
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example"), Cmd("off")],
+            foo_roots=["example", "off"], known=known_both,
+            allow_reenable=False)
+        assert "Will enable on next sync: none" in pages[0]
+        assert "removes them without re-enabling them " \
+            "(preserved disabled" in pages[0]
+        # Proposed-new published, enable_new off/on.
+        for enable_new, needle, absent in (
+                (False, "removes them without enabling them "
+                        "(proposed, awaiting the "
+                        "enable_new opt-in)",
+                 "will enable and keep/republish"),
+                (True, "will enable and keep/republish them",
+                 "removes them without")):
+            pages = await status_for(
+                listing={"slash": {"example": 1}},
+                tree_cmds=[Cmd("example")],
+                remote=[Cmd("example"), Cmd("new")],
+                foo_roots=["example", "new"],
+                known=["1:example"], proposed=["1:new"],
+                enable_new=enable_new)
+            assert needle in pages[0], (enable_new, pages[0])
+            assert absent not in pages[0], enable_new
+        # Repro 2: enabled outside-filter root missing from
+        # the fetched set — missing, never published.
+        pages = await status_for(
+            listing={"slash": {"example": 1, "outside": 2}},
+            tree_cmds=[Cmd("example"), Cmd("outside")],
+            remote=[Cmd("example")],
+            foo_roots=["example"], bar_roots=["outside"],
+            known=["1:example"])
+        assert "Missing from Discord: 1" in pages[0]
+        assert "Enabled outside filter but missing from " \
+            "Discord: 1" in pages[0]
+        assert "already enabled and verified published" \
+            not in pages[0]
+        assert "Up to date" not in pages[0]
+        joined = "\n".join(pages)
+        assert "Published outside filter (verified in " \
+            "fetched set): 0 (none)" in joined
+        # Outside present in the fetched set: verified
+        # published, not missing.
+        pages = await status_for(
+            listing={"slash": {"example": 1, "outside": 2}},
+            tree_cmds=[Cmd("example"), Cmd("outside")],
+            remote=[Cmd("example"), Cmd("outside")],
+            foo_roots=["example"], bar_roots=["outside"],
+            known=["1:example"])
+        assert "already enabled and verified published " \
+            "globally" in pages[0]
+        assert "Missing from Discord" not in pages[0]
+        assert "Enabled outside filter but missing" \
+            not in pages[0]
+        # Outside unknown: no fetch surface, then fetch
+        # failure — not verified either way, never clean.
+        for remote, fetch_fail in ((None, False),
+                                   (None, True)):
+            pages = await status_for(
+                listing={"slash": {"example": 1,
+                                   "outside": 2}},
+                tree_cmds=[Cmd("example"), Cmd("outside")],
+                remote=remote, fetch_fail=fetch_fail,
+                foo_roots=["example"],
+                bar_roots=["outside"],
+                known=["1:example"])
+            assert "Enabled outside filter, publication " \
+                "not verified: 1" in pages[0], pages[0]
+            assert "already enabled and verified " \
+                "published" not in pages[0]
+            assert "Up to date" not in pages[0]
+        # First run with both opt-ins preset: preview
+        # refuses; confirmed first run removes, enables
+        # nothing new.
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example"), Cmd("off")],
+            foo_roots=["example", "off"], baseline=False,
+            enable_new=True, allow_reenable=True)
+        assert "Will enable on next sync: none" in pages[0]
+        assert "neither removes nor re-enables them yet" \
+            in pages[0]
+        assert "will enable and keep/republish" \
+            not in pages[0]
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example"), Cmd("off")],
+            foo_roots=["example", "off"], baseline=False,
+            enable_new=True, allow_reenable=True,
+            allow_global_removal=True)
+        assert "first sync will remove them and enable " \
+            "nothing new" in pages[0]
+        # Typed plan: user demo preserved/published-disabled
+        # is not covered by chat-input demo.
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example"), Cmd("demo", type=USER)],
+            foo_roots=["example"],
+            foo_app=[Cmd("demo"), Cmd("demo", type=USER)],
+            known=["1:example", "1:demo", "2:demo"])
+        assert "demo (type 2)" in pages[0]
+        assert "removes them without re-enabling them " \
+            "(preserved disabled" in pages[0]
+        assert "will enable and keep/republish" \
+            not in pages[0]
+        # Journal force-enable is part of the actual plan:
+        # rolled back under the recorded stamp, so status
+        # shows Will enable despite allow_reenable off.
+        journal = sc.make_journal(
+            phase="needs_reconcile", stamp="placeholder",
+            enabled_before={(1, "example")},
+            to_enable=[Cmd("off")],
+            expected=[Cmd("example"), Cmd("off")], at=1.0)
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example"), Cmd("off")],
+            foo_roots=["example", "off"], known=known_both,
+            allow_reenable=False, journal=journal)
+        assert "Will enable on next sync: off" in pages[0]
+        assert "will enable and keep/republish them" \
+            in pages[0]
+        assert "removes them without re-enabling" \
+            not in pages[0]
+        # Clean matching inventories (dormant outside-filter
+        # root neither enabled nor published): Up to date.
+        pages = await status_for(
+            listing={"slash": {"example": 1}},
+            tree_cmds=[Cmd("example")],
+            remote=[Cmd("example")],
+            foo_roots=["example"], bar_roots=["dormant"],
+            known=["1:example"])
+        assert "✅ **Up to date**" in pages[0]
+        assert "No warnings" in pages[0]
+
+    run(scenario())
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
